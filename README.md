@@ -137,3 +137,7 @@ npm test
 ```
 
 Tests run against an in-repo deterministic fake Koma SDK adapter (`test/fake-koma-adapter.mjs`) using `@agentclientprotocol/sdk`'s `client()` builder, verifying the entire ACP v1 wire lifecycle without requiring live LLM provider credentials.
+
+## License
+
+Koma ACP is licensed under the [Apache License, Version 2.0](LICENSE).
