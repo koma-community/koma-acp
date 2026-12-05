@@ -1,0 +1,75 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { RequestError } from "@agentclientprotocol/sdk";
+import { SdkError } from "@koma-community/sdk";
+import { parseCliArgs } from "../dist/cli.js";
+import { toAcpError } from "../dist/errors.js";
+import { describeApprovalGate, describeToolMessage, inferToolKind } from "../dist/tools.js";
+
+test("inferToolKind categorizes common Koma tools", () => {
+  assert.equal(inferToolKind("bash: ls -la"), "execute");
+  assert.equal(inferToolKind("write: src/app.ts"), "edit");
+  assert.equal(inferToolKind("delete file /tmp/a"), "delete");
+  assert.equal(inferToolKind("web_fetch https://example.com"), "fetch");
+  assert.equal(inferToolKind("grep pattern"), "search");
+  assert.equal(inferToolKind("read_file README.md"), "read");
+  assert.equal(inferToolKind("mystery"), "other");
+});
+
+test("describeApprovalGate parses standard and sub-agent approval reasons", () => {
+  const std = describeApprovalGate("call-1", "bash: rm -rf ./build");
+  assert.equal(std.name, "bash");
+  assert.equal(std.kind, "execute");
+  assert.equal(std.title, "bash: rm -rf ./build");
+
+  const sub = describeApprovalGate(
+    "subagent-2:c1",
+    "sub-agent #2 (scout) wants to run git_operator: push origin main",
+  );
+  assert.equal(sub.name, "git_operator");
+  assert.equal(sub.kind, "execute");
+  assert.match(sub.title, /sub-agent #2/);
+});
+
+test("describeToolMessage summarizes JSON and plain tool output", () => {
+  const jsonDesc = describeToolMessage('{"tool":"read_file","ok":true}', 1);
+  assert.equal(jsonDesc.name, "read_file");
+  assert.equal(jsonDesc.kind, "read");
+
+  const plainDesc = describeToolMessage("\n   hello world\nsecond line", 2);
+  assert.equal(plainDesc.title, "hello world");
+});
+
+test("toAcpError maps Koma SdkError codes to ACP JSON-RPC error codes", () => {
+  const notFound = toAcpError(new SdkError("not_found", "unknown session"), {
+    sessionId: "sess-1",
+  });
+  assert.ok(notFound instanceof RequestError);
+  assert.equal(notFound.code, -32002);
+  assert.deepEqual(notFound.data, { sessionId: "sess-1" });
+
+  const invalid = toAcpError(new SdkError("invalid_input", "bad cwd"));
+  assert.equal(invalid.code, -32602);
+
+  const unsupported = toAcpError(new SdkError("unsupported_method", "no", "not_sent", undefined, "usage.query"));
+  assert.equal(unsupported.code, -32601);
+});
+
+test("parseCliArgs parses flags and env defaults accurately", () => {
+  const res = parseCliArgs(
+    ["--koma", "/opt/koma", "--mode", "auto", "--model", "claude-sonnet", "--timeout-ms", "45000", "--debug"],
+    {},
+  );
+  assert.equal(res.action, "serve");
+  assert.equal(res.options.executable, "/opt/koma");
+  assert.equal(res.options.defaultMode, "auto");
+  assert.equal(res.options.defaultModelId, "claude-sonnet");
+  assert.equal(res.options.timeoutMs, 45000);
+  assert.equal(res.options.debug, true);
+  assert.equal(res.options.externalApprovals, true);
+
+  assert.throws(
+    () => parseCliArgs(["--no-external-approvals", "--mode", "ask"], {}),
+    /cannot be combined/,
+  );
+});

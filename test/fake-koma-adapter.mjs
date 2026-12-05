@@ -1,0 +1,854 @@
+#!/usr/bin/env node
+/**
+ * Deterministic fake `koma sdk serve` adapter for testing `koma-acp` end-to-end
+ * without invoking an LLM provider or modifying real ~/.koma state.
+ */
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const STATE_FILE = process.env.FAKE_KOMA_STATE_FILE;
+const METHODS = [
+  "create",
+  "resume",
+  "state",
+  "submit",
+  "enqueue",
+  "interrupt",
+  "interrupt_and_submit",
+  "approve",
+  "configure",
+  "detach",
+  "config.get",
+  "config.roles.unassign",
+  "config.effort.get",
+  "config.effort.set",
+  "config.limits.get",
+  "config.limits.set",
+  "sessions.info",
+  "sessions.list",
+  "sessions.rename",
+  "sessions.delete",
+  "sessions.stop",
+  "sessions.transcript",
+  "skills.list",
+];
+
+function defaultStore() {
+  return {
+    sessions: {
+      "room-ignored-1": {
+        session_id: "room-ignored-1",
+        name: "Team Room",
+        workdir: "/tmp",
+        kind: "room",
+        created_at: 1700000000,
+        updated_at: 1700000005,
+        live: false,
+        working: null,
+        locked: false,
+        policy: { plan: "forbid", approval: "reject" },
+        model_uuid: "model-alpha",
+        model_id: "alpha-1",
+        effort: "default",
+        messages: [],
+      },
+    },
+    providers: [
+      {
+        provider_uuid: "prov-openai",
+        name: "demo-openai",
+        api_type: "openai",
+        endpoint: "https://api.example.test/v1",
+        endpoint_redacted: false,
+        managed: false,
+        has_key: true,
+        key_state: "set",
+        model_count: 2,
+      },
+      {
+        provider_uuid: "prov-managed",
+        name: "managed-ext",
+        api_type: "anthropic",
+        endpoint: "https://managed.example.test",
+        endpoint_redacted: false,
+        managed: true,
+        has_key: true,
+        key_state: "set",
+        model_count: 1,
+      },
+    ],
+    models: [
+      {
+        model_uuid: "model-alpha",
+        name: "Alpha 1",
+        model_id: "alpha-1",
+        provider_uuid: "prov-openai",
+        provider_kind: "provider",
+        provider_name: "demo-openai",
+        route: null,
+        roles: ["main"],
+        other_roles: false,
+        source_uuid: null,
+      },
+      {
+        model_uuid: "model-beta",
+        name: "Beta 2",
+        model_id: "beta-2",
+        provider_uuid: "prov-openai",
+        provider_kind: "provider",
+        provider_name: "demo-openai",
+        route: "fast",
+        roles: [],
+        other_roles: false,
+        source_uuid: null,
+      },
+      {
+        model_uuid: "model-managed",
+        name: "Managed Model",
+        model_id: "managed-1",
+        provider_uuid: "prov-managed",
+        provider_kind: "oauth",
+        provider_name: "managed-ext",
+        route: null,
+        roles: [],
+        other_roles: false,
+        source_uuid: null,
+      },
+    ],
+    skills: [
+      {
+        name: "review-diff",
+        scope: "project",
+        tier: "project-agent",
+        description: "Review staged git changes",
+        triggers: [],
+        triggers_truncated: false,
+        tags: ["git"],
+        tags_truncated: false,
+        pinned: false,
+        editable: true,
+        generation: "gen-1",
+        path: "/tmp/skills/review-diff/SKILL.md",
+        effective: true,
+        shadowed_by: null,
+      },
+      {
+        name: "shadowed-skill",
+        scope: "computer",
+        tier: "global",
+        description: "Shadowed skill",
+        triggers: [],
+        triggers_truncated: false,
+        tags: [],
+        tags_truncated: false,
+        pinned: false,
+        editable: true,
+        generation: "gen-2",
+        path: "/tmp/skills/shadowed/SKILL.md",
+        effective: false,
+        shadowed_by: "project-agent",
+      },
+    ],
+  };
+}
+
+function loadStore() {
+  if (!STATE_FILE || !existsSync(STATE_FILE)) {
+    const store = defaultStore();
+    if (STATE_FILE) saveStore(store);
+    return store;
+  }
+  return JSON.parse(readFileSync(STATE_FILE, "utf8"));
+}
+
+function saveStore(store) {
+  if (!STATE_FILE) return;
+  writeFileSync(STATE_FILE, JSON.stringify(store, null, 2), "utf8");
+}
+
+function writeFrame(obj) {
+  process.stdout.write(`${JSON.stringify(obj)}\n`);
+}
+
+let seq = 0;
+let boundSessionId = null;
+let revision = 0;
+let externalApprovals = false;
+let currentState = null;
+let currentUsage = null;
+let pendingApprovalResolver = null;
+let activeCancelResolver = null;
+let activeRunningTurnId = null;
+let interruptRequestedForTurnId = null;
+let turnCounter = 0;
+
+function buildRoleRoutes(session) {
+  const model = loadStore().models.find((m) => m.model_uuid === session.model_uuid);
+  const mainRoute = {
+    role: "main",
+    origin: "session",
+    model_uuid: model?.model_uuid ?? null,
+    source_uuid: null,
+    configured_model: model?.model_id ?? session.model_id,
+    provider_uuid: model?.provider_uuid ?? null,
+    provider_name: model?.provider_name ?? null,
+    effective_model: model?.model_id ?? session.model_id,
+    reason: null,
+  };
+  return [
+    mainRoute,
+    ...["awareness", "safeguard", "compactor", "planner"].map((role) => ({
+      role,
+      origin: "inherit_main",
+      model_uuid: null,
+      source_uuid: null,
+      configured_model: mainRoute.configured_model,
+      provider_uuid: mainRoute.provider_uuid,
+      provider_name: mainRoute.provider_name,
+      effective_model: mainRoute.effective_model,
+      reason: null,
+    })),
+  ];
+}
+
+function buildSessionInfo(session) {
+  return {
+    name: session.name ?? session.session_id,
+    effort: session.effort ?? "default",
+    routes: buildRoleRoutes(session),
+    limits: {
+      max_output_tokens: 0,
+      context_window_limit: 0,
+      context_model_alias: "",
+      effective_window: 128000,
+    },
+    usage: currentUsage,
+    daemon: {
+      version: "0.4.20-fake",
+      ipc_protocol: 1,
+      capabilities: [],
+    },
+    observed_at_ms: Date.now(),
+  };
+}
+
+function emitState(resynced = false) {
+  revision += 1;
+  currentState = { ...currentState, revision };
+  seq += 1;
+  writeFrame({
+    type: "event",
+    event: "state",
+    seq,
+    state: currentState,
+    resynced,
+  });
+}
+
+function emitOutputAppend(text) {
+  const prev = currentState.streaming ?? "";
+  const offset = Buffer.byteLength(prev, "utf8");
+  revision += 1;
+  currentState = {
+    ...currentState,
+    revision,
+    streaming: prev + text,
+  };
+  seq += 1;
+  writeFrame({
+    type: "event",
+    event: "output_append",
+    seq,
+    revision,
+    offset,
+    text,
+  });
+}
+
+function emitTurn() {
+  seq += 1;
+  writeFrame({
+    type: "event",
+    event: "turn",
+    seq,
+    revision: currentState.revision,
+    turn: currentState.turn,
+  });
+}
+
+function persistBoundMessages() {
+  if (!boundSessionId || !currentState) return;
+  const store = loadStore();
+  const s = store.sessions[boundSessionId];
+  if (s) {
+    s.messages = currentState.messages;
+    s.updated_at = Math.floor(Date.now() / 1000);
+    saveStore(store);
+  }
+}
+
+function replyResult(id, result) {
+  writeFrame({ type: "response", id, result });
+}
+
+function replyError(id, code, message, extra = {}) {
+  writeFrame({
+    type: "response",
+    id,
+    error: { code, message, delivery: "not_sent", ...extra },
+  });
+}
+
+async function runPromptScenario(turnId, text, attachments = []) {
+  const finishTurn = (assistantText, opts = {}) => {
+    if (activeRunningTurnId === turnId) {
+      activeRunningTurnId = null;
+      interruptRequestedForTurnId = null;
+    }
+    currentState = {
+      ...currentState,
+      working: false,
+      awaiting_approval: false,
+      approval_reason: null,
+      pending_approval: null,
+      gate: null,
+      streaming: null,
+      messages: assistantText !== null
+        ? [...currentState.messages, { role: "assistant", content: assistantText }]
+        : currentState.messages,
+      turn: {
+        id: turnId,
+        state: opts.state ?? "finished",
+        error: opts.error ?? null,
+      },
+    };
+    currentUsage = {
+      last_prompt_tokens: 1200,
+      last_cached_tokens: 200,
+      output_tokens_total: 350,
+      cost_total: 0.0125,
+      context: {
+        prompt_tokens: 1200,
+        effective_window: 128000,
+        estimated: false,
+        cached_tokens: 200,
+        drss_active: false,
+      },
+    };
+    const store = loadStore();
+    const s = store.sessions[boundSessionId];
+    if (s && !s.name) {
+      s.name = "Demo Session Title";
+      saveStore(store);
+    }
+    persistBoundMessages();
+    emitState();
+    emitTurn();
+  };
+
+  // Start running turn with user message appended
+  currentState = {
+    ...currentState,
+    working: true,
+    streaming: null,
+    messages: [...currentState.messages, { role: "user", content: text }],
+    turn: { id: turnId, state: "running", error: null },
+  };
+  persistBoundMessages();
+  emitState();
+  emitTurn();
+
+  if (text.includes("FAIL_TURN")) {
+    await sleep(10);
+    finishTurn(null, { state: "failed", error: "provider rate limit exceeded" });
+    return;
+  }
+
+  if (text.includes("SLOW_CANCEL")) {
+    await sleep(10);
+    if (interruptRequestedForTurnId === turnId) {
+      finishTurn(null, { state: "interrupted" });
+      return;
+    }
+    emitOutputAppend("Working on long task...");
+    if (interruptRequestedForTurnId !== turnId) {
+      await new Promise((resolve) => {
+        activeCancelResolver = resolve;
+      });
+    }
+    activeCancelResolver = null;
+    finishTurn(null, { state: "interrupted" });
+    return;
+  }
+
+  if (text.includes("APPROVE_TEST")) {
+    await sleep(10);
+    emitOutputAppend("Preparing command...");
+    await sleep(10);
+    const callId = `call-${turnCounter}`;
+    const reason = "bash: echo hello-from-koma";
+    currentState = {
+      ...currentState,
+      awaiting_approval: true,
+      approval_reason: reason,
+      pending_approval: { call_id: callId, reason },
+      gate: { kind: "tool", reason, supported: externalApprovals },
+    };
+    emitState();
+
+    const decision = await new Promise((resolve) => {
+      pendingApprovalResolver = resolve;
+    });
+    pendingApprovalResolver = null;
+
+    currentState = {
+      ...currentState,
+      awaiting_approval: false,
+      approval_reason: null,
+      pending_approval: null,
+      gate: null,
+      streaming: null,
+      messages: [
+        ...currentState.messages,
+        { role: "assistant", content: "Preparing command..." },
+        {
+          role: "tool",
+          content: decision
+            ? "hello-from-koma\n(exit 0)"
+            : '{"error":"approval_rejected","executed":false}',
+        },
+      ],
+    };
+    emitState();
+    await sleep(10);
+    const finalReply = decision ? "Command approved and executed." : "Command was rejected.";
+    emitOutputAppend(finalReply);
+    await sleep(10);
+    finishTurn(finalReply);
+    return;
+  }
+
+  if (text.includes("AUTO_TOOL")) {
+    await sleep(10);
+    currentState = {
+      ...currentState,
+      messages: [
+        ...currentState.messages,
+        { role: "tool", content: '{"tool":"read_file","lines":42}' },
+      ],
+    };
+    emitState();
+    await sleep(10);
+    emitOutputAppend("Read ");
+    emitOutputAppend("42 lines.");
+    await sleep(10);
+    finishTurn("Read 42 lines.");
+    return;
+  }
+
+  if (text.includes("CHECK_ATTACHMENTS")) {
+    const summary = attachments.map((att) => {
+      if (att.kind === "image_file") {
+        return `image_file(exists=${att.exists},size=${att.size})`;
+      }
+      return `pasted_text(name=${att.name},len=${att.len})`;
+    });
+    const reply = `Attachments: ${summary.join(", ")}`;
+    await sleep(10);
+    emitOutputAppend(reply);
+    await sleep(10);
+    finishTurn(reply);
+    return;
+  }
+
+  // Default streaming echo
+  const chunks = ["Hello ", "from ", `Koma! (${text})`];
+  for (const chunk of chunks) {
+    await sleep(5);
+    emitOutputAppend(chunk);
+  }
+  await sleep(5);
+  finishTurn(chunks.join(""));
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// 1. Emit initial hello frame
+writeFrame({
+  type: "hello",
+  protocol: 1,
+  binary: { path: "/fake/bin/koma", version: "0.4.20-fake" },
+  diagnostics: [],
+  capabilities: METHODS.slice(0, 10),
+  methods: METHODS,
+  features: ["errors.reason", "state.session_info", "create.name"],
+  events: ["state", "output_append", "turn"],
+  limits: {
+    frame_bytes: 41943040,
+    request_ids: 65536,
+    text_bytes: 2097152,
+    attachments: { count: 16, pasted_bytes: 2097152, total_bytes: 33554432 },
+  },
+});
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let req;
+  try {
+    req = JSON.parse(line);
+  } catch {
+    process.stderr.write("invalid json\n");
+    process.exit(1);
+  }
+  handleRequest(req);
+});
+
+function handleRequest(req) {
+  const { id, method, params = {} } = req;
+
+  if (method === "create") {
+    const store = loadStore();
+    const sessionId = randomUUID();
+    externalApprovals = Boolean(params.external_approvals);
+    const policy = params.policy ?? { plan: "forbid", approval: "reject" };
+    const now = Math.floor(Date.now() / 1000);
+    const modelId = params.model_id ?? "alpha-1";
+    const matchedModel = store.models.find((m) => m.model_id === modelId) ?? store.models[0];
+    const row = {
+      session_id: sessionId,
+      name: params.name ?? null,
+      workdir: params.cwd,
+      kind: "coding",
+      created_at: now,
+      updated_at: now,
+      live: true,
+      working: false,
+      locked: false,
+      policy,
+      model_uuid: matchedModel.model_uuid,
+      model_id: matchedModel.model_id,
+      effort: "default",
+      messages: [],
+    };
+    store.sessions[sessionId] = row;
+    saveStore(store);
+
+    boundSessionId = sessionId;
+    revision = 1;
+    currentState = {
+      revision,
+      external_approvals: externalApprovals,
+      pending_approval: null,
+      gate: null,
+      session_id: sessionId,
+      cwd: params.cwd,
+      model_id: row.model_id,
+      policy,
+      turn: null,
+      working: false,
+      awaiting_approval: false,
+      approval_reason: null,
+      pending_count: 0,
+      messages: [],
+      streaming: null,
+    };
+
+    replyResult(id, { state: currentState, session_info: buildSessionInfo(row) });
+    return;
+  }
+
+  if (method === "resume") {
+    const store = loadStore();
+    const row = store.sessions[params.session_id];
+    if (!row || row.kind !== "coding") {
+      replyError(id, "not_found", "unknown session");
+      return;
+    }
+    externalApprovals = Boolean(params.external_approvals);
+    const policy = params.policy ?? row.policy ?? { plan: "forbid", approval: "reject" };
+    row.policy = policy;
+    row.live = true;
+    saveStore(store);
+
+    boundSessionId = row.session_id;
+    revision = 1;
+    currentState = {
+      revision,
+      external_approvals: externalApprovals,
+      pending_approval: null,
+      gate: null,
+      session_id: row.session_id,
+      cwd: row.workdir,
+      model_id: row.model_id,
+      policy,
+      turn: null,
+      working: false,
+      awaiting_approval: false,
+      approval_reason: null,
+      pending_count: 0,
+      messages: row.messages ?? [],
+      streaming: null,
+    };
+
+    replyResult(id, { state: currentState, session_info: buildSessionInfo(row) });
+    return;
+  }
+
+  if (method === "state") {
+    const store = loadStore();
+    const row = store.sessions[boundSessionId];
+    replyResult(id, { state: currentState, session_info: buildSessionInfo(row) });
+    return;
+  }
+
+  if (method === "sessions.info") {
+    const store = loadStore();
+    const row = store.sessions[boundSessionId];
+    replyResult(id, { session_info: buildSessionInfo(row) });
+    return;
+  }
+
+  if (method === "sessions.list") {
+    const store = loadStore();
+    const kind = params.kind ?? "all";
+    const rows = Object.values(store.sessions)
+      .filter((s) => kind === "all" || s.kind === kind)
+      .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0))
+      .map((s) => ({
+        session_id: s.session_id,
+        name: s.name,
+        workdir: s.workdir,
+        kind: s.kind,
+        created_at: s.created_at,
+        updated_at: s.updated_at,
+        live: s.live,
+        working: s.working,
+        locked: s.locked,
+        bound: s.session_id === boundSessionId,
+        parent_session_id: null,
+        room_session_id: null,
+        room_live: false,
+      }));
+    replyResult(id, { sessions: rows, next_cursor: null });
+    return;
+  }
+
+  if (method === "sessions.stop") {
+    const store = loadStore();
+    const row = store.sessions[params.session_id];
+    if (!row) {
+      replyResult(id, { stopped: true, was_live: false });
+      return;
+    }
+    const wasLive = Boolean(row.live);
+    row.live = false;
+    saveStore(store);
+    replyResult(id, { stopped: true, was_live: wasLive });
+    return;
+  }
+
+  if (method === "sessions.delete") {
+    const store = loadStore();
+    const row = store.sessions[params.session_id];
+    if (!row) {
+      replyError(id, "not_found", "unknown session");
+      return;
+    }
+    if (params.session_id === boundSessionId) {
+      replyError(id, "invalid_state", "cannot delete bound session", { reason: "bound_self" });
+      return;
+    }
+    if (row.live) {
+      replyError(id, "invalid_state", "session is live", { reason: "live" });
+      return;
+    }
+    delete store.sessions[params.session_id];
+    saveStore(store);
+    replyResult(id, {
+      deleted: true,
+      kind: row.kind,
+      orphaned_room_session_id: null,
+    });
+    return;
+  }
+
+  if (method === "sessions.transcript") {
+    const store = loadStore();
+    const row = store.sessions[params.session_id];
+    if (!row) {
+      replyError(id, "not_found", "unknown session");
+      return;
+    }
+    const since = params.since ?? 0;
+    const messages = (row.messages ?? [])
+      .map((m, idx) => ({
+        id: idx + 1,
+        role: m.role,
+        text: m.content,
+        created_at: row.created_at ?? 1700000000,
+      }))
+      .filter((m) => m.id > since);
+    replyResult(id, {
+      session_id: row.session_id,
+      live: Boolean(row.live),
+      messages,
+      next_since: null,
+    });
+    return;
+  }
+
+  if (method === "skills.list") {
+    const store = loadStore();
+    replyResult(id, {
+      project_workdir: params.workdir ?? null,
+      skills: store.skills,
+      diagnostics: [],
+      diagnostics_truncated: false,
+      next_cursor: null,
+    });
+    return;
+  }
+
+  if (method === "config.get") {
+    const store = loadStore();
+    const row = boundSessionId ? store.sessions[boundSessionId] : null;
+    replyResult(id, {
+      revision: "0123456789abcdef",
+      file: "ok",
+      view: params.view ?? (boundSessionId ? "session" : "global"),
+      providers: store.providers,
+      providers_truncated: false,
+      oauth: [],
+      oauth_truncated: false,
+      models: store.models,
+      models_truncated: false,
+      roles: row ? buildRoleRoutes(row) : [],
+      main_fallback: null,
+    });
+    return;
+  }
+
+  if (method === "configure") {
+    const store = loadStore();
+    const main = params.models?.main;
+    if (main && boundSessionId && store.sessions[boundSessionId]) {
+      const matched = store.models.find(
+        (m) => m.provider_name === main.provider && m.model_id === main.model_id,
+      );
+      if (!matched) {
+        replyError(id, "invalid_request", "unknown model/provider");
+        return;
+      }
+      store.sessions[boundSessionId].model_uuid = matched.model_uuid;
+      store.sessions[boundSessionId].model_id = matched.model_id;
+      store.sessions[boundSessionId].effort = "default";
+      saveStore(store);
+      currentState = { ...currentState, model_id: matched.model_id };
+      replyResult(id, {
+        providers: [],
+        models: {
+          main: {
+            uuid: matched.model_uuid,
+            model_id: matched.model_id,
+            provider: main.provider,
+          },
+        },
+      });
+      return;
+    }
+    replyResult(id, { providers: [], models: {} });
+    return;
+  }
+
+  if (method === "config.effort.get") {
+    const store = loadStore();
+    const row = store.sessions[boundSessionId];
+    replyResult(id, {
+      state: "ready",
+      options: ["default", "low", "medium", "high"],
+      selected: row?.effort ?? "default",
+      note: null,
+      main_model_uuid: row?.model_uuid ?? null,
+    });
+    return;
+  }
+
+  if (method === "config.effort.set") {
+    const store = loadStore();
+    const row = store.sessions[boundSessionId];
+    if (!["default", "low", "medium", "high"].includes(params.effort)) {
+      replyError(id, "invalid_request", "effort not offered", { reason: "not_offered" });
+      return;
+    }
+    row.effort = params.effort;
+    saveStore(store);
+    replyResult(id, {
+      effort: params.effort,
+      main_model_uuid: row.model_uuid,
+      superseded: false,
+      session_info: buildSessionInfo(row),
+    });
+    return;
+  }
+
+  if (method === "submit") {
+    turnCounter += 1;
+    const turnId = `turn-${turnCounter}`;
+    activeRunningTurnId = turnId;
+    interruptRequestedForTurnId = null;
+    // Ingest attachment metadata synchronously during submit, mirroring real Koma.
+    const ingested = (params.attachments ?? []).map((att) => {
+      if (att.kind === "image_file") {
+        const exists = existsSync(att.path);
+        const size = exists ? statSync(att.path).size : 0;
+        return { kind: "image_file", exists, size };
+      }
+      return { kind: "pasted_text", name: att.name ?? "", len: att.text.length };
+    });
+    replyResult(id, { disposition: "started", turn_id: turnId, reason: null });
+    void runPromptScenario(turnId, params.text, ingested);
+    return;
+  }
+
+  if (method === "approve") {
+    if (!pendingApprovalResolver) {
+      replyError(id, "invalid_state", "no pending approval");
+      return;
+    }
+    const resolve = pendingApprovalResolver;
+    replyResult(id, { approved: Boolean(params.approve) });
+    resolve(Boolean(params.approve));
+    return;
+  }
+
+  if (method === "interrupt") {
+    if (activeRunningTurnId === params.turn_id) {
+      interruptRequestedForTurnId = params.turn_id;
+      const resolve = activeCancelResolver;
+      replyResult(id, {
+        disposition: "interrupted",
+        turn_id: params.turn_id,
+        reason: null,
+      });
+      resolve?.();
+      return;
+    }
+    replyResult(id, {
+      disposition: "rejected",
+      turn_id: params.turn_id,
+      reason: { code: "stale_turn", message: "turn already finished" },
+    });
+    return;
+  }
+
+  if (method === "detach") {
+    replyResult(id, { detached: true });
+    process.exit(0);
+  }
+
+  replyError(id, "unsupported_method", `Unsupported fake method: ${method}`);
+}
