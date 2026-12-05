@@ -138,6 +138,14 @@ npm test
 
 Tests run against an in-repo deterministic fake Koma SDK adapter (`test/fake-koma-adapter.mjs`) using `@agentclientprotocol/sdk`'s `client()` builder, verifying the entire ACP v1 wire lifecycle without requiring live LLM provider credentials.
 
+## Publishing to npm
+
+Use an npm account with two-factor authentication and publish access to the `koma-community` organization. For the initial release, run `npm login`, `npm ci`, `npm test`, and `npm publish --access public` from this repository. Publish the SDK before the ACP adapter.
+
+For subsequent releases, open the npm package settings and add a GitHub Actions trusted publisher. Set the organization to `koma-community`, repository to `koma-acp`, and workflow filename to `publish.yml`. Leave the environment empty and enable direct publishing. Configure this when you are ready to release the next version. [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/)
+
+On an up-to-date `main`, run `npm version patch` and `git push --follow-tags origin main`. Pull requests and pushes to main run tests. A version tag such as `v0.1.1` also publishes the tested tarball after the tag matches the package version.
+
 ## License
 
 Koma ACP is licensed under the [Apache License, Version 2.0](LICENSE).

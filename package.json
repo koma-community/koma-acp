@@ -37,5 +37,6 @@
     "typescript": "^5.8.0"
   },
   "publishConfig": { "access": "public" },
+  "repository": { "type": "git", "url": "git+https://github.com/koma-community/koma-acp.git" },
   "license": "Apache-2.0"
 }

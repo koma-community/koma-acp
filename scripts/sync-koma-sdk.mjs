@@ -34,6 +34,7 @@ try {
   const lock = JSON.parse(readFileSync(lockPath, "utf8"));
   const entry = lock.packages[`node_modules/${sdk.name}`];
   entry.version = sdk.version;
+  entry.license = JSON.parse(readFileSync(join(sdkSource, "package.json"), "utf8")).license;
   entry.resolved = `file:vendor/${sdk.filename}`;
   entry.integrity = sdk.integrity;
   writeFileSync(lockPath, JSON.stringify(lock, null, 2) + "\n");
