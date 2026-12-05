@@ -1,6 +1,6 @@
 {
   "name": "@koma-community/koma-acp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Agent Client Protocol (ACP) adapter for Koma powered by @koma-community/sdk",
   "type": "module",
   "engines": {
@@ -21,7 +21,8 @@
     "README.md"
   ],
   "scripts": {
-    "prepack": "npm run build", "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
+    "prepack": "npm run build",
+    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test test/*.test.mjs",
     "start": "node dist/cli.js",
@@ -36,7 +37,12 @@
     "@types/node": "^22.0.0",
     "typescript": "^5.8.0"
   },
-  "publishConfig": { "access": "public" },
-  "repository": { "type": "git", "url": "git+https://github.com/koma-community/koma-acp.git" },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/koma-community/koma-acp.git"
+  },
   "license": "Apache-2.0"
 }
