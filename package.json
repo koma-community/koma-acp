@@ -7,7 +7,7 @@
     "node": ">=22"
   },
   "bin": {
-    "koma-acp": "./dist/cli.js"
+    "koma-acp": "dist/cli.js"
   },
   "exports": {
     ".": {

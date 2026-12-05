@@ -24,7 +24,7 @@ koma sdk --help
 
 ## Installation
 
-### From npm *(once published)*
+### From npm
 
 ```sh
 npm install -g @koma-community/koma-acp
