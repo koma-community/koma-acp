@@ -1,6 +1,6 @@
 {
   "name": "@koma-community/koma-acp",
-  "version": "0.1.1",
+  "version": "0.1.2-rc1",
   "description": "Agent Client Protocol (ACP) adapter for Koma powered by @koma-community/sdk",
   "type": "module",
   "engines": {
