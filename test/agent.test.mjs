@@ -71,7 +71,30 @@ test("ACP initialize, session/new, streaming prompt, skills, usage, and session_
       );
 
       const optionIds = (created.configOptions ?? []).map((o) => o.id);
-      assert.deepEqual(optionIds, ["mode", "model", "thought_level"]);
+      assert.deepEqual(optionIds, [
+        "mode",
+        "model",
+        "thought_level",
+        "planner_model",
+        "compactor_model",
+        "safeguard_model",
+        "awareness_model",
+      ]);
+
+      const byId = new Map((created.configOptions ?? []).map((o) => [o.id, o]));
+      assert.equal(byId.get("model")?.category, "model");
+      for (const roleConfigId of [
+        "planner_model",
+        "compactor_model",
+        "safeguard_model",
+        "awareness_model",
+      ]) {
+        assert.equal(byId.get(roleConfigId)?.category, "model_config");
+      }
+      assert.equal(byId.get("planner_model")?.currentValue, "inherit_main");
+      assert.equal(byId.get("compactor_model")?.currentValue, "inherit_main");
+      assert.equal(byId.get("safeguard_model")?.currentValue, "unassigned");
+      assert.equal(byId.get("awareness_model")?.currentValue, "inherit_main");
 
       const promptRes = await agent.request(acp.methods.agent.session.prompt, {
         sessionId: created.sessionId,
@@ -284,6 +307,113 @@ test("ACP config options switch Koma model and thought_level, and auto tool outp
       const effortOpt = effortRes.configOptions.find((o) => o.id === "thought_level");
       assert.equal(effortOpt?.currentValue, "high");
 
+      // Switch secondary roles independently without disturbing Main, other roles, or thought_level
+      const plannerRes = await agent.request(acp.methods.agent.session.setConfigOption, {
+        sessionId: created.sessionId,
+        configId: "planner_model",
+        value: "model-alpha",
+      });
+      assert.equal(
+        plannerRes.configOptions.find((o) => o.id === "planner_model")?.currentValue,
+        "model-alpha",
+      );
+      assert.equal(
+        plannerRes.configOptions.find((o) => o.id === "thought_level")?.currentValue,
+        "high",
+      );
+
+      const compactorRes = await agent.request(acp.methods.agent.session.setConfigOption, {
+        sessionId: created.sessionId,
+        configId: "compactor_model",
+        value: "model-gamma",
+      });
+      const safeguardRes = await agent.request(acp.methods.agent.session.setConfigOption, {
+        sessionId: created.sessionId,
+        configId: "safeguard_model",
+        value: "model-gamma",
+      });
+      const awarenessRes = await agent.request(acp.methods.agent.session.setConfigOption, {
+        sessionId: created.sessionId,
+        configId: "awareness_model",
+        value: "model-alpha",
+      });
+
+      const finalSecondary = new Map(awarenessRes.configOptions.map((o) => [o.id, o]));
+      assert.equal(finalSecondary.get("model")?.currentValue, "model-beta");
+      assert.equal(finalSecondary.get("thought_level")?.currentValue, "high");
+      assert.equal(finalSecondary.get("planner_model")?.currentValue, "model-alpha");
+      assert.equal(finalSecondary.get("compactor_model")?.currentValue, "model-gamma");
+      assert.equal(finalSecondary.get("safeguard_model")?.currentValue, "model-gamma");
+      assert.equal(finalSecondary.get("awareness_model")?.currentValue, "model-alpha");
+      assert.equal(compactorRes.configOptions.find((o) => o.id === "planner_model")?.currentValue, "model-alpha");
+      assert.equal(safeguardRes.configOptions.find((o) => o.id === "compactor_model")?.currentValue, "model-gamma");
+
+      // Invalid sentinel assignments fail with invalidParams (-32602)
+      await assert.rejects(
+        () =>
+          agent.request(acp.methods.agent.session.setConfigOption, {
+            sessionId: created.sessionId,
+            configId: "safeguard_model",
+            value: "inherit_main",
+          }),
+        (err) => err instanceof acp.RequestError && err.code === -32602,
+      );
+      await assert.rejects(
+        () =>
+          agent.request(acp.methods.agent.session.setConfigOption, {
+            sessionId: created.sessionId,
+            configId: "planner_model",
+            value: "unassigned",
+          }),
+        (err) => err instanceof acp.RequestError && err.code === -32602,
+      );
+
+      // Unassign planner, compactor, awareness back to inherit_main and safeguard back to unassigned
+      await agent.request(acp.methods.agent.session.setConfigOption, {
+        sessionId: created.sessionId,
+        configId: "planner_model",
+        value: "inherit_main",
+      });
+      await agent.request(acp.methods.agent.session.setConfigOption, {
+        sessionId: created.sessionId,
+        configId: "compactor_model",
+        value: "inherit_main",
+      });
+      await agent.request(acp.methods.agent.session.setConfigOption, {
+        sessionId: created.sessionId,
+        configId: "safeguard_model",
+        value: "unassigned",
+      });
+      const resetRes = await agent.request(acp.methods.agent.session.setConfigOption, {
+        sessionId: created.sessionId,
+        configId: "awareness_model",
+        value: "inherit_main",
+      });
+      assert.equal(resetRes.configOptions.find((o) => o.id === "planner_model")?.currentValue, "inherit_main");
+      assert.equal(resetRes.configOptions.find((o) => o.id === "compactor_model")?.currentValue, "inherit_main");
+      assert.equal(resetRes.configOptions.find((o) => o.id === "safeguard_model")?.currentValue, "unassigned");
+      assert.equal(resetRes.configOptions.find((o) => o.id === "awareness_model")?.currentValue, "inherit_main");
+
+      // Re-assign compactor explicitly, then switch Main -> explicit role stays while Inherit Main descriptions update
+      await agent.request(acp.methods.agent.session.setConfigOption, {
+        sessionId: created.sessionId,
+        configId: "compactor_model",
+        value: "model-gamma",
+      });
+      const mainChangedRes = await agent.request(acp.methods.agent.session.setConfigOption, {
+        sessionId: created.sessionId,
+        configId: "model",
+        value: "model-alpha",
+      });
+      assert.equal(mainChangedRes.configOptions.find((o) => o.id === "model")?.currentValue, "model-alpha");
+      assert.equal(mainChangedRes.configOptions.find((o) => o.id === "compactor_model")?.currentValue, "model-gamma");
+      const plannerAfterMain = mainChangedRes.configOptions.find((o) => o.id === "planner_model");
+      assert.equal(plannerAfterMain?.currentValue, "inherit_main");
+      assert.match(
+        plannerAfterMain?.options.find((o) => o.value === "inherit_main")?.description ?? "",
+        /Alpha 1/,
+      );
+
       // Verify automatic tool call output & attachments
       const autoRes = await agent.request(acp.methods.agent.session.prompt, {
         sessionId: created.sessionId,
@@ -413,6 +543,65 @@ test("ACP session/list, close, load (replays history), resume (no replay), delet
     });
   } finally {
     await cleanup();
+  }
+});
+
+test("ACP startup roleModels applies overrides on session/new and rejects invalid specs cleanly", async () => {
+  const validHarness = makeHarness({
+    roleModels: {
+      planner: "demo-openai:beta-2@fast",
+      compactor: "gamma-mini",
+      safeguard: "Gamma Mini",
+      awareness: "model-alpha",
+    },
+  });
+  const validClient = acp.client({ name: "role-override-client" });
+
+  try {
+    await validClient.connectWith(validHarness.handle.app, async (agent) => {
+      await agent.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+      const created = await agent.request(acp.methods.agent.session.new, {
+        cwd: validHarness.workspaceDir,
+        mcpServers: [],
+      });
+      const byId = new Map((created.configOptions ?? []).map((o) => [o.id, o]));
+      assert.equal(byId.get("model")?.currentValue, "model-alpha");
+      assert.equal(byId.get("planner_model")?.currentValue, "model-beta");
+      assert.equal(byId.get("compactor_model")?.currentValue, "model-gamma");
+      assert.equal(byId.get("safeguard_model")?.currentValue, "model-gamma");
+      assert.equal(byId.get("awareness_model")?.currentValue, "model-alpha");
+    });
+  } finally {
+    await validHarness.cleanup();
+  }
+
+  const invalidHarness = makeHarness({
+    roleModels: {
+      planner: "non-existent-model",
+    },
+  });
+  const invalidClient = acp.client({ name: "invalid-role-client" });
+
+  try {
+    await invalidClient.connectWith(invalidHarness.handle.app, async (agent) => {
+      await agent.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+      await assert.rejects(
+        () =>
+          agent.request(acp.methods.agent.session.new, {
+            cwd: invalidHarness.workspaceDir,
+            mcpServers: [],
+          }),
+        (err) => err instanceof acp.RequestError && err.code === -32602,
+      );
+    });
+  } finally {
+    await invalidHarness.cleanup();
   }
 });
 

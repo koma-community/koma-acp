@@ -64,9 +64,45 @@ test("parseCliArgs parses flags and env defaults accurately", () => {
   assert.equal(res.options.executable, "/opt/koma");
   assert.equal(res.options.defaultMode, "auto");
   assert.equal(res.options.defaultModelId, "claude-sonnet");
+  assert.equal(res.options.roleModels, undefined);
   assert.equal(res.options.timeoutMs, 45000);
   assert.equal(res.options.debug, true);
   assert.equal(res.options.externalApprovals, true);
+
+  const envRoles = parseCliArgs([], {
+    KOMA_ACP_PLANNER_MODEL: "openai:o3",
+    KOMA_ACP_COMPACTOR_MODEL: "gpt-4.1-mini",
+    KOMA_ACP_SAFEGUARD_MODEL: "unassigned",
+    KOMA_ACP_AWARENESS_MODEL: "inherit_main",
+  });
+  assert.deepEqual(envRoles.options.roleModels, {
+    planner: "openai:o3",
+    compactor: "gpt-4.1-mini",
+    safeguard: "unassigned",
+    awareness: "inherit_main",
+  });
+
+  const cliOverride = parseCliArgs(
+    [
+      "--planner-model",
+      "anthropic:claude-opus",
+      "--compactor-model",
+      "alpha-mini",
+      "--safeguard-model",
+      "clf-1",
+      "--awareness-model",
+      "fast-aware",
+    ],
+    {
+      KOMA_ACP_PLANNER_MODEL: "ignored",
+    },
+  );
+  assert.deepEqual(cliOverride.options.roleModels, {
+    planner: "anthropic:claude-opus",
+    compactor: "alpha-mini",
+    safeguard: "clf-1",
+    awareness: "fast-aware",
+  });
 
   assert.throws(
     () => parseCliArgs(["--no-external-approvals", "--mode", "ask"], {}),

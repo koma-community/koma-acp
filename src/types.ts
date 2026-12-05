@@ -1,4 +1,10 @@
+import type { ModelRoleName } from "@koma-community/sdk";
+
 export type ApprovalMode = "ask" | "auto" | "reject";
+
+export type SecondaryModelRoleName = Exclude<ModelRoleName, "main">;
+
+export type RoleModelOverrides = Partial<Record<SecondaryModelRoleName, string>>;
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -21,6 +27,13 @@ export interface KomaAcpOptions {
   defaultMode?: ApprovalMode;
   /** Optional default Koma model slug/id passed to `create`. */
   defaultModelId?: string;
+  /**
+   * Optional per-role model overrides applied on new sessions (`planner`,
+   * `compactor`, `safeguard`, `awareness`). Accepts a Koma model UUID,
+   * `provider:model_id` (optionally with `@route`), `model_id`, display name,
+   * `"inherit_main"` (planner/compactor/awareness), or `"unassigned"` (safeguard).
+   */
+  roleModels?: RoleModelOverrides;
   /**
    * Enable Koma's external tool approval channel so `koma-acp` can forward tool
    * gates via ACP `session/request_permission` and switch between `ask`, `auto`,

@@ -48,4 +48,13 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/consumer" ./*.tgz --registry=https://registry.npmjs.org
           "$RUNNER_TEMP/consumer/node_modules/.bin/koma-acp" --version
-      - run: npm publish ./*.tgz --access public --registry=https://registry.npmjs.org
+      - name: Publish to npm
+        run: |
+          case "$GITHUB_REF_NAME" in
+            *-*)
+              npm publish ./*.tgz --access public --tag rc --registry=https://registry.npmjs.org
+              ;;
+            *)
+              npm publish ./*.tgz --access public --registry=https://registry.npmjs.org
+              ;;
+          esac

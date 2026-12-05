@@ -6,13 +6,24 @@ import type { KomaAcpOptions } from "./types.js";
 export { createKomaAcpAgent, type KomaAcpAgentHandle } from "./agent.js";
 export { KomaSessionBridge, type KomaSessionBridgeOptions } from "./session.js";
 export {
+  applyInitialRoleModels,
+  applyRoleModelSelection,
+  AWARENESS_MODEL_CONFIG_ID,
   buildAvailableCommandsFromSkills,
   buildModeState,
   buildSessionConfigSnapshot,
+  COMPACTOR_MODEL_CONFIG_ID,
+  getModelRoleForConfigId,
+  INHERIT_MAIN_VALUE,
   isApprovalMode,
   MODE_CONFIG_ID,
   MODEL_CONFIG_ID,
+  PLANNER_MODEL_CONFIG_ID,
+  ROLE_MODEL_CONFIG_IDS,
+  SAFEGUARD_MODEL_CONFIG_ID,
   THOUGHT_LEVEL_CONFIG_ID,
+  UNASSIGNED_MODEL_VALUE,
+  type SessionConfigSnapshot,
 } from "./config.js";
 export { convertPromptToKomaInput, type ConvertedPrompt } from "./prompt.js";
 export { describeApprovalGate, describeToolMessage, inferToolKind, type ToolDescriptor } from "./tools.js";
@@ -23,6 +34,8 @@ export {
   type KomaAcpLogger,
   type KomaAcpOptions,
   type LogLevel,
+  type RoleModelOverrides,
+  type SecondaryModelRoleName,
 } from "./types.js";
 
 export interface StdioServerHandle {

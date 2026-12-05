@@ -49,6 +49,8 @@ function defaultStore() {
         locked: false,
         policy: { plan: "forbid", approval: "reject" },
         model_uuid: "model-alpha",
+        local_main_uuid: null,
+        main_pinned: false,
         model_id: "alpha-1",
         effort: "default",
         messages: [],
@@ -64,7 +66,7 @@ function defaultStore() {
         managed: false,
         has_key: true,
         key_state: "set",
-        model_count: 2,
+        model_count: 3,
       },
       {
         provider_uuid: "prov-managed",
@@ -99,6 +101,18 @@ function defaultStore() {
         provider_kind: "provider",
         provider_name: "demo-openai",
         route: "fast",
+        roles: [],
+        other_roles: false,
+        source_uuid: null,
+      },
+      {
+        model_uuid: "model-gamma",
+        name: "Gamma Mini",
+        model_id: "gamma-mini",
+        provider_uuid: "prov-openai",
+        provider_kind: "provider",
+        provider_name: "demo-openai",
+        route: null,
         roles: [],
         other_roles: false,
         source_uuid: null,
@@ -183,40 +197,120 @@ let activeRunningTurnId = null;
 let interruptRequestedForTurnId = null;
 let turnCounter = 0;
 
-function buildRoleRoutes(session) {
-  const model = loadStore().models.find((m) => m.model_uuid === session.model_uuid);
-  const mainRoute = {
-    role: "main",
-    origin: "session",
-    model_uuid: model?.model_uuid ?? null,
-    source_uuid: null,
-    configured_model: model?.model_id ?? session.model_id,
-    provider_uuid: model?.provider_uuid ?? null,
-    provider_name: model?.provider_name ?? null,
-    effective_model: model?.model_id ?? session.model_id,
-    reason: null,
-  };
-  return [
-    mainRoute,
-    ...["awareness", "safeguard", "compactor", "planner"].map((role) => ({
-      role,
-      origin: "inherit_main",
+const PUBLIC_ROLES = ["main", "awareness", "safeguard", "compactor", "planner"];
+
+function buildRoleRoutes(session, store = loadStore(), view = "session") {
+  const globalMain = store.models.find((m) => m.roles.includes("main")) ?? null;
+  const sessionMain =
+    view === "session" && session?.main_pinned
+      ? store.models.find((m) => m.model_uuid === session.model_uuid) ?? null
+      : null;
+
+  let mainRoute;
+  if (sessionMain) {
+    mainRoute = {
+      role: "main",
+      origin: "session",
+      model_uuid: session.local_main_uuid ?? sessionMain.model_uuid,
+      source_uuid: sessionMain.model_uuid,
+      configured_model: sessionMain.model_id,
+      provider_uuid: sessionMain.provider_uuid,
+      provider_name: sessionMain.provider_name,
+      effective_model: sessionMain.model_id,
+      reason: null,
+    };
+  } else if (globalMain) {
+    mainRoute = {
+      role: "main",
+      origin: "global",
+      model_uuid: globalMain.model_uuid,
+      source_uuid: null,
+      configured_model: globalMain.model_id,
+      provider_uuid: globalMain.provider_uuid,
+      provider_name: globalMain.provider_name,
+      effective_model: globalMain.model_id,
+      reason: null,
+    };
+  } else {
+    mainRoute = {
+      role: "main",
+      origin: "default",
       model_uuid: null,
       source_uuid: null,
-      configured_model: mainRoute.configured_model,
-      provider_uuid: mainRoute.provider_uuid,
-      provider_name: mainRoute.provider_name,
-      effective_model: mainRoute.effective_model,
-      reason: null,
-    })),
+      configured_model: session?.model_id ?? null,
+      provider_uuid: null,
+      provider_name: null,
+      effective_model: session?.model_id ?? null,
+      reason: "unassigned",
+    };
+  }
+
+  return [
+    mainRoute,
+    ...["awareness", "safeguard", "compactor", "planner"].map((role) => {
+      const assigned = store.models.find((m) => m.roles.includes(role)) ?? null;
+      if (assigned) {
+        return {
+          role,
+          origin: "global",
+          model_uuid: assigned.model_uuid,
+          source_uuid: null,
+          configured_model: assigned.model_id,
+          provider_uuid: assigned.provider_uuid,
+          provider_name: assigned.provider_name,
+          effective_model: assigned.model_id,
+          reason: null,
+        };
+      }
+      if (role === "safeguard") {
+        return {
+          role: "safeguard",
+          origin: "default",
+          model_uuid: null,
+          source_uuid: null,
+          configured_model: null,
+          provider_uuid: null,
+          provider_name: null,
+          effective_model: null,
+          reason: "unassigned",
+        };
+      }
+      return {
+        role,
+        origin: "inherit_main",
+        model_uuid: null,
+        source_uuid: null,
+        configured_model: mainRoute.configured_model,
+        provider_uuid: mainRoute.provider_uuid,
+        provider_name: mainRoute.provider_name,
+        effective_model: mainRoute.effective_model,
+        reason: mainRoute.reason,
+      };
+    }),
   ];
 }
 
-function buildSessionInfo(session) {
+function buildConfigView(store, view, session) {
+  return {
+    revision: "0123456789abcdef",
+    file: "ok",
+    view,
+    providers: store.providers,
+    providers_truncated: false,
+    oauth: [],
+    oauth_truncated: false,
+    models: store.models,
+    models_truncated: false,
+    roles: buildRoleRoutes(session, store, view),
+    main_fallback: null,
+  };
+}
+
+function buildSessionInfo(session, store = loadStore()) {
   return {
     name: session.name ?? session.session_id,
     effort: session.effort ?? "default",
-    routes: buildRoleRoutes(session),
+    routes: buildRoleRoutes(session, store, "session"),
     limits: {
       max_output_tokens: 0,
       context_window_limit: 0,
@@ -516,8 +610,19 @@ function handleRequest(req) {
     externalApprovals = Boolean(params.external_approvals);
     const policy = params.policy ?? { plan: "forbid", approval: "reject" };
     const now = Math.floor(Date.now() / 1000);
-    const modelId = params.model_id ?? "alpha-1";
-    const matchedModel = store.models.find((m) => m.model_id === modelId) ?? store.models[0];
+    const globalMain = store.models.find((m) => m.roles.includes("main")) ?? store.models[0];
+    let matchedModel = globalMain;
+    let mainPinned = false;
+    let localMainUuid = null;
+    if (params.model_id) {
+      matchedModel = store.models.find((m) => m.model_id === params.model_id);
+      if (!matchedModel) {
+        replyError(id, "not_found", "unknown model");
+        return;
+      }
+      mainPinned = true;
+      localMainUuid = `local-${randomUUID()}`;
+    }
     const row = {
       session_id: sessionId,
       name: params.name ?? null,
@@ -530,6 +635,8 @@ function handleRequest(req) {
       locked: false,
       policy,
       model_uuid: matchedModel.model_uuid,
+      local_main_uuid: localMainUuid,
+      main_pinned: mainPinned,
       model_id: matchedModel.model_id,
       effort: "default",
       messages: [],
@@ -715,64 +822,168 @@ function handleRequest(req) {
 
   if (method === "config.get") {
     const store = loadStore();
+    const view = params.view ?? (boundSessionId ? "session" : "global");
     const row = boundSessionId ? store.sessions[boundSessionId] : null;
-    replyResult(id, {
-      revision: "0123456789abcdef",
-      file: "ok",
-      view: params.view ?? (boundSessionId ? "session" : "global"),
-      providers: store.providers,
-      providers_truncated: false,
-      oauth: [],
-      oauth_truncated: false,
-      models: store.models,
-      models_truncated: false,
-      roles: row ? buildRoleRoutes(row) : [],
-      main_fallback: null,
-    });
+    replyResult(id, buildConfigView(store, view, row));
     return;
   }
 
   if (method === "configure") {
     const store = loadStore();
-    const main = params.models?.main;
-    if (main && boundSessionId && store.sessions[boundSessionId]) {
-      const matched = store.models.find(
-        (m) => m.provider_name === main.provider && m.model_id === main.model_id,
-      );
-      if (!matched) {
-        replyError(id, "invalid_request", "unknown model/provider");
+    const requestedModels = params.models ?? {};
+    const resolved = [];
+    for (const [role, spec] of Object.entries(requestedModels)) {
+      if (!PUBLIC_ROLES.includes(role)) {
+        replyError(id, "invalid_request", `unknown model role '${role}'`);
         return;
       }
-      store.sessions[boundSessionId].model_uuid = matched.model_uuid;
-      store.sessions[boundSessionId].model_id = matched.model_id;
-      store.sessions[boundSessionId].effort = "default";
-      saveStore(store);
-      currentState = { ...currentState, model_id: matched.model_id };
-      replyResult(id, {
-        providers: [],
-        models: {
-          main: {
-            uuid: matched.model_uuid,
-            model_id: matched.model_id,
-            provider: main.provider,
-          },
-        },
+      const provider = store.providers.find((p) => !p.managed && p.name === spec.provider);
+      if (!provider) {
+        replyError(id, "invalid_request", `unknown or managed provider '${spec.provider}'`);
+        return;
+      }
+      const matched = store.models.find(
+        (m) =>
+          m.provider_uuid === provider.provider_uuid &&
+          m.model_id === spec.model_id &&
+          (m.route ?? null) === (spec.route ?? null),
+      );
+      if (!matched) {
+        replyError(id, "invalid_request", `unknown model/provider for role '${role}'`);
+        return;
+      }
+      resolved.push([role, spec, matched]);
+    }
+
+    const claimedRoles = new Set(resolved.map(([role]) => role));
+    for (const model of store.models) {
+      model.roles = model.roles.filter((r) => !claimedRoles.has(r));
+    }
+
+    const modelsOut = {};
+    for (const [role, spec, matched] of resolved) {
+      if (!matched.roles.includes(role)) {
+        matched.roles.push(role);
+      }
+      modelsOut[role] = {
+        uuid: matched.model_uuid,
+        model_id: matched.model_id,
+        provider: spec.provider,
+      };
+      if (role === "main" && boundSessionId && store.sessions[boundSessionId]) {
+        const sess = store.sessions[boundSessionId];
+        sess.model_uuid = matched.model_uuid;
+        sess.model_id = matched.model_id;
+        sess.main_pinned = true;
+        sess.local_main_uuid = `local-${randomUUID()}`;
+        sess.effort = "default";
+        currentState = { ...currentState, model_id: matched.model_id };
+      }
+    }
+
+    saveStore(store);
+    replyResult(id, { providers: [], models: modelsOut });
+    return;
+  }
+
+  if (method === "config.roles.unassign") {
+    const role = params.role;
+    if (!PUBLIC_ROLES.includes(role)) {
+      replyError(id, "invalid_request", `unknown role '${role}'`, { reason: "out_of_range" });
+      return;
+    }
+    const scope = params.scope ?? "global";
+    if (scope !== "global" && scope !== "session") {
+      replyError(id, "invalid_request", 'scope must be "global" or "session"', {
+        reason: "out_of_range",
       });
       return;
     }
-    replyResult(id, { providers: [], models: {} });
+    if (scope === "session") {
+      if (role !== "main") {
+        replyError(id, "invalid_request", "scope session accepts only role main", {
+          reason: "out_of_range",
+        });
+        return;
+      }
+      if (!boundSessionId) {
+        replyError(id, "invalid_state", "no session bound", { reason: "wrong_binding" });
+        return;
+      }
+      const store = loadStore();
+      const sess = store.sessions[boundSessionId];
+      const wasPinned = Boolean(sess.main_pinned);
+      const previous = wasPinned ? (sess.local_main_uuid ?? sess.model_uuid) : null;
+      if (wasPinned) {
+        const globalMain = store.models.find((m) => m.roles.includes("main")) ?? null;
+        sess.main_pinned = false;
+        sess.local_main_uuid = null;
+        sess.effort = "default";
+        if (globalMain) {
+          sess.model_uuid = globalMain.model_uuid;
+          sess.model_id = globalMain.model_id;
+          currentState = { ...currentState, model_id: globalMain.model_id };
+        }
+        saveStore(store);
+      }
+      replyResult(id, {
+        changed: wasPinned,
+        previous_model_uuid: previous,
+        config: buildConfigView(store, "session", sess),
+        propagation: wasPinned ? { bound: "applied_by_daemon" } : {},
+        session_info: buildSessionInfo(sess, store),
+      });
+      return;
+    }
+
+    const store = loadStore();
+    const holder = store.models.find((m) => m.roles.includes(role)) ?? null;
+    if (holder) {
+      holder.roles = holder.roles.filter((r) => r !== role);
+      saveStore(store);
+    }
+    const boundRow = boundSessionId ? store.sessions[boundSessionId] : null;
+    replyResult(id, {
+      changed: Boolean(holder),
+      previous_model_uuid: holder?.model_uuid ?? null,
+      config: buildConfigView(store, "global", null),
+      propagation: holder
+        ? {
+            bound: boundRow ? "reloaded" : "not_bound",
+            broadcast: "sent",
+            rebind: "not_needed",
+            rooms: "next_start",
+          }
+        : {},
+      ...(boundRow ? { session_info: buildSessionInfo(boundRow, store) } : {}),
+    });
+    return;
+  }
+
+  if (method === "config.limits.get") {
+    if (!boundSessionId) {
+      replyError(id, "invalid_state", "no session bound", { reason: "wrong_binding" });
+      return;
+    }
+    replyResult(id, {
+      max_output_tokens: 0,
+      context_window_limit: 0,
+      context_model_alias: "",
+      effective_window: 128000,
+    });
     return;
   }
 
   if (method === "config.effort.get") {
     const store = loadStore();
     const row = store.sessions[boundSessionId];
+    const mainModelUuid = row ? (row.local_main_uuid ?? row.model_uuid) : null;
     replyResult(id, {
       state: "ready",
       options: ["default", "low", "medium", "high"],
       selected: row?.effort ?? "default",
       note: null,
-      main_model_uuid: row?.model_uuid ?? null,
+      main_model_uuid: mainModelUuid,
     });
     return;
   }
@@ -780,6 +991,13 @@ function handleRequest(req) {
   if (method === "config.effort.set") {
     const store = loadStore();
     const row = store.sessions[boundSessionId];
+    const mainModelUuid = row ? (row.local_main_uuid ?? row.model_uuid) : null;
+    if (params.if_main_model !== undefined && params.if_main_model !== mainModelUuid) {
+      replyError(id, "invalid_state", "the session's Main model changed", {
+        reason: "main_changed",
+      });
+      return;
+    }
     if (!["default", "low", "medium", "high"].includes(params.effort)) {
       replyError(id, "invalid_request", "effort not offered", { reason: "not_offered" });
       return;
@@ -788,9 +1006,9 @@ function handleRequest(req) {
     saveStore(store);
     replyResult(id, {
       effort: params.effort,
-      main_model_uuid: row.model_uuid,
+      main_model_uuid: mainModelUuid,
       superseded: false,
-      session_info: buildSessionInfo(row),
+      session_info: buildSessionInfo(row, store),
     });
     return;
   }

@@ -1,6 +1,7 @@
 import { isAbsolute, resolve } from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
 import { Client as KomaClient, type Hello, type Host } from "@koma-community/sdk";
+import { applyInitialRoleModels } from "./config.js";
 import { toAcpError } from "./errors.js";
 import { KomaSessionBridge } from "./session.js";
 import { createStderrLogger, type ApprovalMode, type KomaAcpOptions } from "./types.js";
@@ -163,6 +164,23 @@ export function createKomaAcpAgent(options: KomaAcpOptions = {}): KomaAcpAgentHa
           policy: komaPolicy(),
           external_approvals: externalApprovals,
         });
+        if (options.roleModels) {
+          try {
+            const rolesChanged = await applyInitialRoleModels(
+              komaSession,
+              options.roleModels,
+              logger,
+            );
+            if (rolesChanged && komaSession.supports("config.limits.get")) {
+              await komaSession.getLimits().catch(() => undefined);
+            }
+          } catch (err) {
+            await komaSession.detach().catch(async () => {
+              await komaSession.close().catch(() => undefined);
+            });
+            throw err;
+          }
+        }
         const initialState = await komaSession.getState();
 
         const bridge = new KomaSessionBridge({

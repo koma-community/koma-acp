@@ -1,13 +1,13 @@
 import * as acp from "@agentclientprotocol/sdk";
 import { SdkError, type Event as KomaEvent, type HelloLimits, type Session, type State as KomaState } from "@koma-community/sdk";
 import {
-  applyModelSelection,
+  applyRoleModelSelection,
   buildAvailableCommandsFromSkills,
   buildModeState,
   buildSessionConfigSnapshot,
+  getModelRoleForConfigId,
   isApprovalMode,
   MODE_CONFIG_ID,
-  MODEL_CONFIG_ID,
   THOUGHT_LEVEL_CONFIG_ID,
 } from "./config.js";
 import { toAcpError } from "./errors.js";
@@ -102,6 +102,24 @@ export class KomaSessionBridge {
       this.logger,
     );
     return snapshot.configOptions;
+  }
+
+  private async refreshSessionRoutes(): Promise<void> {
+    try {
+      if (this.komaSession.supports("config.limits.get")) {
+        // Calling `config.limits.get` triggers `connection.readback()` in Koma's SDK
+        // adapter so `config.get({ view: "session" })` sees updated `routes` without
+        // touching `state.revision`.
+        await this.komaSession.getLimits();
+      } else if (!this.activeTurn) {
+        this.lastState = await this.komaSession.getState();
+      }
+    } catch (err) {
+      this.logger("debug", "Best-effort Koma route refresh failed", {
+        sessionId: this.sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   /**
@@ -218,7 +236,8 @@ export class KomaSessionBridge {
       return this.getConfigOptions();
     }
 
-    if (request.configId === MODEL_CONFIG_ID) {
+    const role = getModelRoleForConfigId(request.configId);
+    if (role) {
       const snapshot = await buildSessionConfigSnapshot(
         this.komaSession,
         this.mode,
@@ -226,10 +245,14 @@ export class KomaSessionBridge {
         this.lastState.model_id,
         this.logger,
       );
+      let changed = false;
       try {
-        await applyModelSelection(this.komaSession, snapshot, value);
+        changed = await applyRoleModelSelection(this.komaSession, snapshot, role, value);
       } catch (err) {
         throw toAcpError(err, { sessionId: this.sessionId });
+      }
+      if (changed) {
+        await this.refreshSessionRoutes();
       }
       const updated = await this.getConfigOptions();
       this.enqueueUpdate({

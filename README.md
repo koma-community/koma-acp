@@ -91,6 +91,10 @@ Save settings, open the Agent Panel, and choose **Koma** from the new-thread men
   - `mode` — approval mode (`ask`, `auto`, `reject`)
   - `model` — lists configured Koma models via `config.get` and switches user-owned provider Main models via `session.configure`
   - `thought_level` — reads and updates Koma reasoning effort via `config.effort.get` / `config.effort.set`
+  - `planner_model` — assigns or unassigns Koma's Planner model (`category: "model_config"`, inherits Main via `inherit_main` when unassigned)
+  - `compactor_model` — assigns or unassigns Koma's Compactor model (`category: "model_config"`, inherits Main via `inherit_main` when unassigned)
+  - `safeguard_model` — assigns or unassigns Koma's Safeguard / guardrails classifier model (`category: "model_config"`, fails closed via `unassigned` and never inherits Main)
+  - `awareness_model` — assigns or unassigns Koma's project Awareness model (`category: "model_config"`, inherits Main via `inherit_main` when unassigned)
 - **Rich prompt inputs** — supports ACP `text`, base64 `image` blocks (written to temporary files ingested by Koma and cleaned up after each turn), embedded `resource` blocks (`pasted_text` or `image_file`), and `resource_link` blocks.
 - **Cancellation** — maps ACP `session/cancel` to Koma `session.interrupt(turn_id)` and aborts pending permission prompts.
 - **Skills & metadata** — advertises effective Koma skills through `available_commands_update`, plus post-turn `usage_update` and `session_info_update`.
@@ -120,7 +124,11 @@ koma-acp [options]
 | --- | --- | --- | --- |
 | `--koma <path>` | `KOMA_EXECUTABLE` | `koma` | Path to the `koma` executable |
 | `--mode <ask\|auto\|reject>` | `KOMA_ACP_MODE` | `ask` | Initial session approval mode |
-| `--model <model-id>` | `KOMA_ACP_MODEL` | *(Koma default)* | Default Koma model ID for new sessions |
+| `--model <model-id>` | `KOMA_ACP_MODEL` | *(Koma default)* | Default Koma Main model ID for new sessions |
+| `--planner-model <model>` | `KOMA_ACP_PLANNER_MODEL` | *(Koma config)* | Planner role model override for new sessions (UUID, `provider:model_id[@route]`, `model_id`, name, or `inherit_main`) |
+| `--compactor-model <model>` | `KOMA_ACP_COMPACTOR_MODEL` | *(Koma config)* | Compactor role model override for new sessions (same formats, or `inherit_main`) |
+| `--safeguard-model <model>` | `KOMA_ACP_SAFEGUARD_MODEL` | *(Koma config)* | Safeguard (guardrails) model override for new sessions (same formats, or `unassigned`) |
+| `--awareness-model <model>` | `KOMA_ACP_AWARENESS_MODEL` | *(Koma config)* | Awareness role model override for new sessions (same formats, or `inherit_main`) |
 | `--no-external-approvals` | — | `false` | Enforce daemon-level `approval: "reject"` with `external_approvals: false` |
 | `--timeout-ms <ms>` | — | *(SDK default)* | Timeout for Koma SDK calls in milliseconds |
 | `--debug` | `KOMA_ACP_DEBUG=1` | `false` | Write debug diagnostics to `stderr` |

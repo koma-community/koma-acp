@@ -4,7 +4,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isApprovalMode } from "./config.js";
 import { serveStdio } from "./index.js";
-import { createStderrLogger, type ApprovalMode, type KomaAcpOptions } from "./types.js";
+import {
+  createStderrLogger,
+  type ApprovalMode,
+  type KomaAcpOptions,
+  type RoleModelOverrides,
+} from "./types.js";
 
 const PACKAGE_VERSION = readPackageVersion();
 
@@ -14,14 +19,18 @@ Usage:
   koma-acp [options]
 
 Options:
-  --koma <path>             Path to the koma executable (env: KOMA_EXECUTABLE, default: koma)
-  --mode <ask|auto|reject>  Initial approval mode (env: KOMA_ACP_MODE, default: ask)
-  --model <model-id>        Default Koma model id for new sessions (env: KOMA_ACP_MODEL)
-  --no-external-approvals   Disable Koma external approvals (forces daemon reject policy)
-  --timeout-ms <ms>         Koma SDK request timeout in milliseconds
-  --debug                   Enable debug logging on stderr (env: KOMA_ACP_DEBUG=1)
-  -v, --version             Print version and exit
-  -h, --help                Print this help text and exit
+  --koma <path>                Path to the koma executable (env: KOMA_EXECUTABLE, default: koma)
+  --mode <ask|auto|reject>     Initial approval mode (env: KOMA_ACP_MODE, default: ask)
+  --model <model-id>           Default Koma Main model id for new sessions (env: KOMA_ACP_MODEL)
+  --planner-model <model>      Planner role model override for new sessions (env: KOMA_ACP_PLANNER_MODEL)
+  --compactor-model <model>    Compactor role model override for new sessions (env: KOMA_ACP_COMPACTOR_MODEL)
+  --safeguard-model <model>    Safeguard (guardrails) model override for new sessions (env: KOMA_ACP_SAFEGUARD_MODEL)
+  --awareness-model <model>    Awareness role model override for new sessions (env: KOMA_ACP_AWARENESS_MODEL)
+  --no-external-approvals      Disable Koma external approvals (forces daemon reject policy)
+  --timeout-ms <ms>            Koma SDK request timeout in milliseconds
+  --debug                      Enable debug logging on stderr (env: KOMA_ACP_DEBUG=1)
+  -v, --version                Print version and exit
+  -h, --help                   Print this help text and exit
 
 Transport:
   Speaks ACP v1 (newline-delimited JSON-RPC 2.0) on stdin/stdout.
@@ -50,6 +59,18 @@ export function parseCliArgs(
 ): ParsedCli {
   let executable = env.KOMA_EXECUTABLE?.trim() || undefined;
   let defaultModelId = env.KOMA_ACP_MODEL?.trim() || undefined;
+  const roleModels: RoleModelOverrides = {
+    ...(env.KOMA_ACP_PLANNER_MODEL?.trim() ? { planner: env.KOMA_ACP_PLANNER_MODEL.trim() } : {}),
+    ...(env.KOMA_ACP_COMPACTOR_MODEL?.trim()
+      ? { compactor: env.KOMA_ACP_COMPACTOR_MODEL.trim() }
+      : {}),
+    ...(env.KOMA_ACP_SAFEGUARD_MODEL?.trim()
+      ? { safeguard: env.KOMA_ACP_SAFEGUARD_MODEL.trim() }
+      : {}),
+    ...(env.KOMA_ACP_AWARENESS_MODEL?.trim()
+      ? { awareness: env.KOMA_ACP_AWARENESS_MODEL.trim() }
+      : {}),
+  };
   let debug = env.KOMA_ACP_DEBUG === "1" || env.KOMA_ACP_DEBUG === "true";
   let externalApprovals = true;
   let timeoutMs: number | undefined;
@@ -99,6 +120,30 @@ export function parseCliArgs(
         defaultModelId = value;
         break;
       }
+      case "--planner-model": {
+        const value = argv[++i];
+        if (!value) throw new Error("--planner-model requires a model argument");
+        roleModels.planner = value;
+        break;
+      }
+      case "--compactor-model": {
+        const value = argv[++i];
+        if (!value) throw new Error("--compactor-model requires a model argument");
+        roleModels.compactor = value;
+        break;
+      }
+      case "--safeguard-model": {
+        const value = argv[++i];
+        if (!value) throw new Error("--safeguard-model requires a model argument");
+        roleModels.safeguard = value;
+        break;
+      }
+      case "--awareness-model": {
+        const value = argv[++i];
+        if (!value) throw new Error("--awareness-model requires a model argument");
+        roleModels.awareness = value;
+        break;
+      }
       case "--timeout-ms": {
         const value = argv[++i];
         const parsed = Number(value);
@@ -123,6 +168,7 @@ export function parseCliArgs(
       executable,
       defaultMode,
       defaultModelId,
+      ...(Object.keys(roleModels).length > 0 ? { roleModels } : {}),
       externalApprovals,
       timeoutMs,
       debug,
