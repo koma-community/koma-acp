@@ -83,6 +83,9 @@ Save settings, open the Agent Panel, and choose **Koma** from the new-thread men
 
 - **Full ACP v1 session lifecycle** — `initialize`, `session/new`, `session/load` (with transcript replay), `session/resume`, `session/list` (coding sessions only), `session/close`, and `session/delete`.
 - **Real-time streaming** — translates Koma `output_append` deltas and `state` snapshots into ordered ACP `agent_message_chunk` updates with deduplication and automatic `event_overflow` resync.
+- **Structured tool calls** — Koma's assistant `tool_calls` and `tool` results become ACP `tool_call` / `tool_call_update` updates with the real tool name, a `name(args)` title, a `ToolKind`, parsed `rawInput`, follow-along `locations`, and the paired `rawOutput`.
+- **Sub-agents vs external agents** — internal Koma minions (`task` calls) are announced as ACP child sessions with `subagent_update` and referenced from the spawn call; external agent spawns (for example T3 Code's `mcp__t3-code__delegate_task`) are tagged as `external` in `_meta.koma.agentSpawn`, so a harness can tell the two apart.
+- **Local slash commands** — `/internet` is answered by the adapter and never sent to the model. New and resumed ACP sessions request Koma's `full` internet tier (when the installed Koma exposes `config.internet.set`).
 - **Interactive tool approvals & modes** — instant switching via `session/set_mode` and `session/set_config_option`:
   - `ask` *(default)* — forwards Koma's external tool gates to the client through `session/request_permission` (`Allow once`, `Allow all in session`, `Reject`, `Reject all in session`).
   - `auto` — automatically approves tool gates for the rest of the session.

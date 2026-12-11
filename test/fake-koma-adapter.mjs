@@ -25,6 +25,7 @@ const METHODS = [
   "config.effort.set",
   "config.limits.get",
   "config.limits.set",
+  "config.internet.set",
   "sessions.info",
   "sessions.list",
   "sessions.rename",
@@ -541,6 +542,125 @@ async function runPromptScenario(turnId, text, attachments = []) {
     return;
   }
 
+  if (text.includes("TOOL_CALLS")) {
+    await sleep(10);
+    currentState = {
+      ...currentState,
+      messages: [
+        ...currentState.messages,
+        {
+          role: "assistant",
+          content: "",
+          tool_calls: [
+            {
+              id: "call-read-1",
+              name: "read",
+              arguments: JSON.stringify({ path: "/tmp/demo.txt" }),
+            },
+          ],
+        },
+      ],
+    };
+    emitState();
+    await sleep(10);
+    currentState = {
+      ...currentState,
+      messages: [
+        ...currentState.messages,
+        { role: "tool", tool_call_id: "call-read-1", content: "demo file contents" },
+      ],
+    };
+    emitState();
+    await sleep(5);
+    finishTurn("Read the file.");
+    return;
+  }
+
+  if (text.includes("MINION_SPAWN")) {
+    await sleep(10);
+    currentState = {
+      ...currentState,
+      messages: [
+        ...currentState.messages,
+        {
+          role: "assistant",
+          content: "",
+          tool_calls: [
+            {
+              id: "call-task-1",
+              name: "task",
+              arguments: JSON.stringify({ agent: "researcher", prompt: "find docs" }),
+            },
+          ],
+        },
+      ],
+    };
+    emitState();
+    await sleep(10);
+    currentState = {
+      ...currentState,
+      subagents: [
+        {
+          id: 1,
+          name: "researcher",
+          label: "find docs",
+          status: "running",
+          detached: false,
+          blocking: true,
+          steps: 0,
+        },
+      ],
+    };
+    emitState();
+    await sleep(10);
+    currentState = {
+      ...currentState,
+      subagents: currentState.subagents.map((sa) => ({ ...sa, status: "done", blocking: false })),
+      messages: [
+        ...currentState.messages,
+        { role: "tool", tool_call_id: "call-task-1", content: "sub-agent #1 finished" },
+      ],
+    };
+    emitState();
+    await sleep(5);
+    finishTurn("Delegate finished.");
+    return;
+  }
+
+  if (text.includes("EXTERNAL_SPAWN")) {
+    await sleep(10);
+    currentState = {
+      ...currentState,
+      messages: [
+        ...currentState.messages,
+        {
+          role: "assistant",
+          content: "",
+          tool_calls: [
+            {
+              id: "call-external-1",
+              name: "mcp__t3-code__delegate_task",
+              arguments: JSON.stringify({ task: "build the app" }),
+            },
+          ],
+        },
+      ],
+    };
+    emitState();
+    await sleep(10);
+    currentState = {
+      ...currentState,
+      messages: [
+        ...currentState.messages,
+        { role: "tool", tool_call_id: "call-external-1", content: "delegated to t3 child thread" },
+      ],
+    };
+    emitState();
+    await sleep(5);
+    finishTurn("Delegated externally.");
+    return;
+  }
+
   if (text.includes("CHECK_ATTACHMENTS")) {
     const summary = attachments.map((att) => {
       if (att.kind === "image_file") {
@@ -661,6 +781,7 @@ function handleRequest(req) {
       approval_reason: null,
       pending_count: 0,
       messages: [],
+      subagents: [],
       streaming: null,
     };
 
@@ -698,6 +819,7 @@ function handleRequest(req) {
       approval_reason: null,
       pending_count: 0,
       messages: row.messages ?? [],
+      subagents: [],
       streaming: null,
     };
 
@@ -957,6 +1079,25 @@ function handleRequest(req) {
         : {},
       ...(boundRow ? { session_info: buildSessionInfo(boundRow, store) } : {}),
     });
+    return;
+  }
+
+  if (method === "config.internet.set") {
+    if (!boundSessionId) {
+      replyError(id, "invalid_state", "no session bound", { reason: "wrong_binding" });
+      return;
+    }
+    if (params.mode !== "simple" && params.mode !== "full") {
+      replyError(id, "invalid_request", 'mode must be "simple" or "full"');
+      return;
+    }
+    const store = loadStore();
+    const row = store.sessions[boundSessionId];
+    if (row) {
+      row.internet_mode = params.mode;
+      saveStore(store);
+    }
+    replyResult(id, { internet_mode: params.mode });
     return;
   }
 

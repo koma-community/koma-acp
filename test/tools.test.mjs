@@ -3,8 +3,17 @@ import { test } from "node:test";
 import { RequestError } from "@agentclientprotocol/sdk";
 import { SdkError } from "@koma-community/sdk";
 import { parseCliArgs } from "../dist/cli.js";
+import { mergeAvailableCommands, parseLocalCommand, runLocalCommand } from "../dist/commands.js";
 import { toAcpError } from "../dist/errors.js";
-import { describeApprovalGate, describeToolMessage, inferToolKind } from "../dist/tools.js";
+import {
+  classifyAgentSpawn,
+  describeApprovalGate,
+  describeToolCall,
+  describeToolMessage,
+  inferToolKind,
+  splitMcpToolName,
+  toolResultFailed,
+} from "../dist/tools.js";
 
 test("inferToolKind categorizes common Koma tools", () => {
   assert.equal(inferToolKind("bash: ls -la"), "execute");
@@ -38,6 +47,74 @@ test("describeToolMessage summarizes JSON and plain tool output", () => {
 
   const plainDesc = describeToolMessage("\n   hello world\nsecond line", 2);
   assert.equal(plainDesc.title, "hello world");
+});
+
+test("describeToolCall builds ACP metadata and classifies agent spawns", () => {
+  const read = describeToolCall("read", '{"path":"/tmp/a.txt"}', 1);
+  assert.equal(read.title, "read(/tmp/a.txt)");
+  assert.equal(read.kind, "read");
+  assert.deepEqual(read.rawInput, { path: "/tmp/a.txt" });
+  assert.deepEqual(read.locations, [{ path: "/tmp/a.txt" }]);
+  assert.equal(read.agentSpawn, null);
+
+  const minion = describeToolCall(
+    "task",
+    '{"agent":"researcher","prompt":"find docs","run_in_background":false}',
+    2,
+  );
+  assert.match(minion.title, /^task\(researcher: find docs\)$/);
+  assert.deepEqual(minion.agentSpawn, {
+    origin: "internal",
+    kind: "minion",
+    agent: "researcher",
+    task: "find docs",
+  });
+
+  const external = describeToolCall(
+    "mcp__t3-code__delegate_task",
+    '{"task":"build the app"}',
+    3,
+  );
+  assert.equal(external.agentSpawn.origin, "external");
+  assert.equal(external.agentSpawn.kind, "agent");
+  assert.equal(external.agentSpawn.server, "t3-code");
+  assert.equal(external.agentSpawn.tool, "delegate_task");
+
+  // Messaging a minion is not spawning one.
+  assert.equal(classifyAgentSpawn("task_send", { agent_id: 1 }), null);
+  assert.equal(classifyAgentSpawn("mcp__t3-code__t3_thread_read", {}), null);
+  assert.deepEqual(splitMcpToolName("mcp__srv__tool"), { server: "srv", tool: "tool" });
+  assert.equal(splitMcpToolName("bash"), null);
+});
+
+test("toolResultFailed recognizes Koma error envelopes", () => {
+  assert.equal(toolResultFailed("error: permission denied"), true);
+  assert.equal(toolResultFailed('{"error":"approval_rejected","executed":false}'), true);
+  assert.equal(toolResultFailed('{"ok":false}'), true);
+  assert.equal(toolResultFailed("a.txt\n(exit 0)"), false);
+});
+
+test("slash commands: /internet is adapter-local, multi-line text is not", () => {
+  assert.deepEqual(parseLocalCommand("  /Internet  full "), { name: "internet", args: ["full"] });
+  assert.equal(parseLocalCommand("/internet full\nand then run tests"), null);
+  assert.equal(parseLocalCommand("hello"), null);
+  assert.equal(runLocalCommand(parseLocalCommand("/skill review-diff")), null);
+
+  for (const text of ["/internet", "/internet full", "/internet simple"]) {
+    const reply = runLocalCommand(parseLocalCommand(text));
+    assert.match(reply, /full/i, text);
+  }
+  assert.match(runLocalCommand(parseLocalCommand("/internet turbo")), /Usage:/);
+
+  const merged = mergeAvailableCommands(
+    [{ name: "internet", description: "builtin" }],
+    [
+      { name: "internet", description: "skill shadow" },
+      { name: "review-diff", description: "skill" },
+    ],
+  );
+  assert.deepEqual(merged.map((c) => c.name), ["internet", "review-diff"]);
+  assert.equal(merged[0].description, "builtin");
 });
 
 test("toAcpError maps Koma SdkError codes to ACP JSON-RPC error codes", () => {

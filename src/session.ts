@@ -10,9 +10,21 @@ import {
   MODE_CONFIG_ID,
   THOUGHT_LEVEL_CONFIG_ID,
 } from "./config.js";
+import {
+  BUILTIN_COMMANDS,
+  mergeAvailableCommands,
+  parseLocalCommand,
+  runLocalCommand,
+} from "./commands.js";
 import { toAcpError } from "./errors.js";
 import { convertPromptToKomaInput } from "./prompt.js";
-import { describeApprovalGate, describeToolMessage } from "./tools.js";
+import {
+  describeApprovalGate,
+  describeToolCall,
+  describeToolMessage,
+  toolResultFailed,
+  type AgentSpawnInfo,
+} from "./tools.js";
 import type { ApprovalMode, KomaAcpLogger } from "./types.js";
 
 interface ActiveTurn {
@@ -23,6 +35,7 @@ interface ActiveTurn {
   abortController: AbortController;
   settled: boolean;
   inProgressToolCalls: string[];
+  toolCallIds: string[];
   resolve: (response: acp.PromptResponse) => void;
   reject: (error: unknown) => void;
 }
@@ -64,6 +77,21 @@ export class KomaSessionBridge {
 
   private readonly handledApprovals = new Set<string>();
   private readonly reportedUnsupportedGates = new Set<string>();
+
+  /** Tool calls already sent to the client, keyed by Koma's tool call id. */
+  private readonly emittedToolCalls = new Map<
+    string,
+    { name: string; status: "in_progress" | "completed" | "failed"; agentSpawn: AgentSpawnInfo | null }
+  >();
+  /** Ordered emitted call ids still waiting for a result (FIFO pairing fallback). */
+  private readonly pendingToolCallIds: string[] = [];
+  /** Sub-agent id -> last announced status, so one ACP update is sent per change. */
+  private readonly emittedSubagents = new Map<number, string>();
+  /** Sub-agents already referenced by an internal spawn call. */
+  private readonly linkedSubagents = new Set<number>();
+  /** Internal spawn calls that may still need a session reference. */
+  private readonly spawnCalls = new Map<string, AgentSpawnInfo>();
+  private readonly linkedSpawnCalls = new Set<string>();
 
   private activeTurn: ActiveTurn | null = null;
   private notifyChain: Promise<void> = Promise.resolve();
@@ -151,17 +179,15 @@ export class KomaSessionBridge {
       }
     }
 
-    for (const msg of this.lastState.messages) {
-      this.emitHistoricalMessage(msg.role, msg.content);
-    }
+    this.replayStateMessages(this.lastState.messages);
     await this.flushNotifications();
   }
 
   /**
-   * Advertises effective Koma skills as ACP slash commands after session creation/load/resume.
+   * Advertises built-in adapter commands plus effective Koma skills as ACP
+   * slash commands after session creation/load/resume.
    */
   scheduleAvailableCommandsUpdate(): void {
-    if (!this.komaSession.supports("skills.list")) return;
     setImmediate(() => {
       if (this.closed) return;
       void this.publishAvailableCommands();
@@ -169,26 +195,30 @@ export class KomaSessionBridge {
   }
 
   private async publishAvailableCommands(): Promise<void> {
-    try {
-      const result = await this.komaSession.listSkills({
-        scope: "all",
-        workdir: this.cwd,
-        limit: 200,
-      });
-      if (this.closed) return;
-      const commands = buildAvailableCommandsFromSkills(result.skills);
-      if (commands.length > 0) {
-        this.enqueueUpdate({
-          sessionUpdate: "available_commands_update",
-          availableCommands: commands,
+    let skillCommands: acp.AvailableCommand[] = [];
+    if (this.komaSession.supports("skills.list")) {
+      try {
+        const result = await this.komaSession.listSkills({
+          scope: "all",
+          workdir: this.cwd,
+          limit: 200,
+        });
+        if (this.closed) return;
+        skillCommands = buildAvailableCommandsFromSkills(result.skills);
+      } catch (err) {
+        this.logger("debug", "Unable to list Koma skills for available_commands_update", {
+          sessionId: this.sessionId,
+          error: err instanceof Error ? err.message : String(err),
         });
       }
-    } catch (err) {
-      this.logger("debug", "Unable to list Koma skills for available_commands_update", {
-        sessionId: this.sessionId,
-        error: err instanceof Error ? err.message : String(err),
-      });
     }
+
+    const commands = mergeAvailableCommands(BUILTIN_COMMANDS, skillCommands);
+    if (commands.length === 0) return;
+    this.enqueueUpdate({
+      sessionUpdate: "available_commands_update",
+      availableCommands: commands,
+    });
   }
 
   async setMode(modeId: string): Promise<void> {
@@ -317,6 +347,17 @@ export class KomaSessionBridge {
 
     const { input, cleanup } = await convertPromptToKomaInput(blocks, this.limits);
 
+    // Adapter-local slash commands never reach the model. An ACP session runs
+    // the full internet tier, so `/internet` is a report, not a Koma turn.
+    const local = parseLocalCommand(input.text);
+    const localReply = local ? runLocalCommand(local) : null;
+    if (localReply !== null) {
+      await cleanup();
+      this.emitAssistantChunk(localReply);
+      await this.flushNotifications();
+      return { stopReason: "end_turn" };
+    }
+
     let turnResolve!: (response: acp.PromptResponse) => void;
     let turnReject!: (error: unknown) => void;
     const turnPromise = new Promise<acp.PromptResponse>((resolve, reject) => {
@@ -333,6 +374,7 @@ export class KomaSessionBridge {
       abortController,
       settled: false,
       inProgressToolCalls: [],
+      toolCallIds: [],
       resolve: turnResolve,
       reject: turnReject,
     };
@@ -552,6 +594,10 @@ export class KomaSessionBridge {
       this.committedCount = state.messages.length;
     }
 
+    // Announce child sessions before any tool call can reference them (ACP
+    // requires a known child before its `session` content reference).
+    this.announceSubagents(state);
+
     if (!this.activeTurn) {
       this.committedCount = state.messages.length;
       this.streamedText = state.streaming ?? "";
@@ -565,11 +611,13 @@ export class KomaSessionBridge {
 
       if (msg.role === "assistant") {
         this.reconcileCommittedAssistantMessage(msg.content);
+        this.emitCommittedToolCalls(msg, state);
       } else if (msg.role === "tool") {
-        this.emitObservedToolMessage(msg.content);
+        this.emitObservedToolMessage(msg.content, msg.tool_call_id ?? null);
       }
     }
     this.committedCount = state.messages.length;
+    this.linkWaitingSpawnCalls(state.subagents ?? []);
 
     // 2. Reconcile in-progress streaming assistant text.
     const streaming = state.streaming ?? "";
@@ -622,38 +670,78 @@ export class KomaSessionBridge {
     this.currentAssistantMessageId = null;
   }
 
-  private emitObservedToolMessage(content: string): void {
+  /**
+   * Emits the ACP `tool_call` for every call an assistant message requested.
+   * Koma's SDK state carries the structured call, so the client sees the real
+   * tool name, `name(args)` signature, parsed raw input, and follow-along paths
+   * instead of only the tool result text.
+   */
+  private emitCommittedToolCalls(
+    message: KomaState["messages"][number],
+    state: KomaState,
+  ): void {
+    const calls = message.tool_calls ?? [];
+    if (calls.length === 0) return;
+
     const turn = this.activeTurn;
-    const pairedCallId = turn?.inProgressToolCalls.shift();
+    const subagents = state.subagents ?? [];
+
+    for (const call of calls) {
+      if (this.emittedToolCalls.has(call.id)) continue;
+
+      this.toolCounter += 1;
+      const descriptor = describeToolCall(call.name, call.arguments, this.toolCounter);
+      const spawn = descriptor.agentSpawn;
+      const sessionRef = spawn?.origin === "internal"
+        ? this.linkSpawnToSubagent(call.id, spawn, subagents)
+        : null;
+
+      if (spawn?.origin === "internal") {
+        this.spawnCalls.set(call.id, spawn);
+      }
+      this.emittedToolCalls.set(call.id, {
+        name: call.name,
+        status: "in_progress",
+        agentSpawn: spawn,
+      });
+      this.pendingToolCallIds.push(call.id);
+      if (turn) turn.toolCallIds.push(call.id);
+
+      this.enqueueUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: call.id,
+        title: descriptor.title,
+        name: descriptor.name,
+        kind: descriptor.kind,
+        status: "in_progress",
+        rawInput: descriptor.rawInput,
+        ...(descriptor.locations.length > 0 ? { locations: descriptor.locations } : {}),
+        ...(sessionRef ? { content: [{ type: "session", sessionId: sessionRef }] } : {}),
+        _meta: this.toolCallMeta(call.id, spawn),
+      });
+    }
+  }
+
+  private emitObservedToolMessage(content: string, toolCallId: string | null): void {
+    const pairedCallId = this.pairToolResult(toolCallId);
 
     if (pairedCallId) {
-      this.enqueueUpdate({
-        sessionUpdate: "tool_call_update",
-        toolCallId: pairedCallId,
-        status: "completed",
-        content: [
-          {
-            type: "content",
-            content: {
-              type: "text",
-              text: content,
-            },
-          },
-        ],
-      });
+      this.completeToolCall(pairedCallId, content);
       return;
     }
 
+    // No matching call (an older adapter that exposes no tool call ids): show
+    // the result as a standalone completed call, as before.
     this.toolCounter += 1;
-    const toolCallId = `koma-tool-${this.toolCounter}`;
+    const toolCallIdFallback = `koma-tool-${this.toolCounter}`;
     const descriptor = describeToolMessage(content, this.toolCounter);
     this.enqueueUpdate({
       sessionUpdate: "tool_call",
-      toolCallId,
+      toolCallId: toolCallIdFallback,
       title: descriptor.title,
       ...(descriptor.name ? { name: descriptor.name } : {}),
       kind: descriptor.kind,
-      status: "completed",
+      status: toolResultFailed(content) ? "failed" : "completed",
       content: [
         {
           type: "content",
@@ -663,7 +751,149 @@ export class KomaSessionBridge {
           },
         },
       ],
+      rawOutput: { output: content },
     });
+  }
+
+  /** Finds the emitted call a tool result answers: by id, then FIFO. */
+  private pairToolResult(preferred: string | null): string | null {
+    if (preferred) {
+      const tracked = this.emittedToolCalls.get(preferred);
+      if (tracked?.status === "in_progress") return preferred;
+    }
+
+    const turn = this.activeTurn;
+    if (turn) {
+      while (turn.inProgressToolCalls.length > 0) {
+        const id = turn.inProgressToolCalls.shift()!;
+        if (this.emittedToolCalls.get(id)?.status === "in_progress") return id;
+      }
+    }
+
+    for (const id of this.pendingToolCallIds) {
+      if (this.emittedToolCalls.get(id)?.status === "in_progress") return id;
+    }
+    return null;
+  }
+
+  private completeToolCall(id: string, content: string): void {
+    const tracked = this.emittedToolCalls.get(id);
+    if (!tracked || tracked.status !== "in_progress") return;
+
+    const failed = toolResultFailed(content);
+    tracked.status = failed ? "failed" : "completed";
+    const index = this.pendingToolCallIds.indexOf(id);
+    if (index >= 0) this.pendingToolCallIds.splice(index, 1);
+
+    this.enqueueUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: id,
+      status: tracked.status,
+      content: [
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text: content,
+          },
+        },
+      ],
+      rawOutput: { output: content },
+    });
+  }
+
+  private toolCallMeta(
+    callId: string,
+    spawn: AgentSpawnInfo | null,
+  ): Record<string, unknown> {
+    return {
+      koma: {
+        toolCallId: callId,
+        ...(spawn ? { agentSpawn: spawn } : {}),
+      },
+    };
+  }
+
+  /**
+   * Announces every Koma sub-agent as an ACP child session so the client can
+   * tell an internal minion apart from an external agent spawn. The synthetic
+   * id is stable for the life of the parent session.
+   */
+  private announceSubagents(state: KomaState): void {
+    const subagents = state.subagents ?? [];
+    for (const subagent of subagents) {
+      const previous = this.emittedSubagents.get(subagent.id);
+      if (previous === subagent.status) continue;
+
+      // A resumed session can restore already-finished minions. Do not
+      // announce those as fresh children; only live (or parked) ones matter.
+      if (previous === undefined && subagent.status !== "running" && !subagent.blocking) {
+        this.emittedSubagents.set(subagent.id, subagent.status);
+        continue;
+      }
+      this.emittedSubagents.set(subagent.id, subagent.status);
+
+      if (this.clientCapabilities.subagents) {
+        this.enqueueUpdate({
+          sessionUpdate: "subagent_update",
+          sessionId: this.subagentSessionId(subagent.id),
+          title: subagent.name,
+          description: subagent.label,
+          cwd: this.cwd,
+          state: { state: subagent.status === "running" ? "running" : "idle" },
+          _meta: {
+            koma: {
+              subagentId: subagent.id,
+              status: subagent.status,
+              detached: subagent.detached,
+              blocking: subagent.blocking,
+              steps: subagent.steps,
+            },
+          },
+        });
+      }
+    }
+
+    this.linkWaitingSpawnCalls(subagents);
+  }
+
+  private linkWaitingSpawnCalls(
+    subagents: NonNullable<KomaState["subagents"]>,
+  ): void {
+    for (const [callId, spawn] of this.spawnCalls) {
+      if (this.linkedSpawnCalls.has(callId)) continue;
+      const sessionId = this.linkSpawnToSubagent(callId, spawn, subagents);
+      if (!sessionId) continue;
+      this.enqueueUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: callId,
+        content: [{ type: "session", sessionId }],
+        _meta: this.toolCallMeta(callId, spawn),
+      });
+    }
+  }
+
+  private linkSpawnToSubagent(
+    callId: string,
+    spawn: AgentSpawnInfo,
+    subagents: NonNullable<KomaState["subagents"]>,
+  ): string | null {
+    if (spawn.origin !== "internal") return null;
+    const running = subagents.filter(
+      (subagent) => subagent.status === "running" && !this.linkedSubagents.has(subagent.id),
+    );
+    const match =
+      (spawn.agent ? running.find((subagent) => subagent.name === spawn.agent) : undefined) ??
+      running[0];
+    if (!match) return null;
+
+    this.linkedSubagents.add(match.id);
+    this.linkedSpawnCalls.add(callId);
+    return this.subagentSessionId(match.id);
+  }
+
+  private subagentSessionId(id: number): string {
+    return `koma-subagent:${this.sessionId}:${id}`;
   }
 
   private handleApprovalState(state: KomaState): void {
@@ -681,14 +911,36 @@ export class KomaSessionBridge {
         pending.call_id,
         pending.reason ?? state.approval_reason,
       );
-      this.enqueueUpdate({
-        sessionUpdate: "tool_call",
-        toolCallId: pending.call_id,
-        title: descriptor.title,
-        ...(descriptor.name ? { name: descriptor.name } : {}),
-        kind: descriptor.kind,
-        status: "pending",
-      });
+      if (!turn.toolCallIds.includes(pending.call_id)) {
+        turn.toolCallIds.push(pending.call_id);
+      }
+
+      const existing = this.emittedToolCalls.get(pending.call_id);
+      if (existing) {
+        this.enqueueUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: pending.call_id,
+          title: descriptor.title,
+          ...(descriptor.name ? { name: descriptor.name } : {}),
+          kind: descriptor.kind,
+          status: "pending",
+        });
+      } else {
+        this.emittedToolCalls.set(pending.call_id, {
+          name: descriptor.name ?? "tool",
+          status: "in_progress",
+          agentSpawn: null,
+        });
+        this.enqueueUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: pending.call_id,
+          title: descriptor.title,
+          ...(descriptor.name ? { name: descriptor.name } : {}),
+          kind: descriptor.kind,
+          status: "pending",
+          _meta: this.toolCallMeta(pending.call_id, null),
+        });
+      }
 
       void this.resolveToolApproval(turn, pending.call_id, descriptor);
       return;
@@ -811,12 +1063,18 @@ export class KomaSessionBridge {
       // Register in-progress BEFORE awaiting `approve` because Koma events
       // (including the resulting tool message) can precede the method response.
       turn.inProgressToolCalls.push(callId);
+      const tracked = this.emittedToolCalls.get(callId);
+      if (tracked) tracked.status = "in_progress";
       this.enqueueUpdate({
         sessionUpdate: "tool_call_update",
         toolCallId: callId,
         status: "in_progress",
       });
     } else {
+      const tracked = this.emittedToolCalls.get(callId);
+      if (tracked) tracked.status = "failed";
+      const pendingIdx = this.pendingToolCallIds.indexOf(callId);
+      if (pendingIdx >= 0) this.pendingToolCallIds.splice(pendingIdx, 1);
       this.enqueueUpdate({
         sessionUpdate: "tool_call_update",
         toolCallId: callId,
@@ -838,6 +1096,8 @@ export class KomaSessionBridge {
         const idx = turn.inProgressToolCalls.indexOf(callId);
         if (idx >= 0) {
           turn.inProgressToolCalls.splice(idx, 1);
+          const tracked = this.emittedToolCalls.get(callId);
+          if (tracked) tracked.status = "failed";
           this.enqueueUpdate({
             sessionUpdate: "tool_call_update",
             toolCallId: callId,
@@ -878,15 +1138,24 @@ export class KomaSessionBridge {
     if (turn.settled) return;
     turn.settled = true;
 
-    // Finalize any approved tool calls that never had a paired tool message.
-    while (turn.inProgressToolCalls.length > 0) {
-      const id = turn.inProgressToolCalls.shift()!;
+    // Finalize any tool calls this turn started without a paired tool message.
+    const terminalStatus = observed.state === "finished" ? "completed" : "failed";
+    const seen = new Set<string>();
+    for (const id of turn.toolCallIds) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const tracked = this.emittedToolCalls.get(id);
+      if (!tracked || tracked.status !== "in_progress") continue;
+      tracked.status = terminalStatus;
+      const index = this.pendingToolCallIds.indexOf(id);
+      if (index >= 0) this.pendingToolCallIds.splice(index, 1);
       this.enqueueUpdate({
         sessionUpdate: "tool_call_update",
         toolCallId: id,
-        status: observed.state === "finished" ? "completed" : "failed",
+        status: terminalStatus,
       });
     }
+    turn.inProgressToolCalls.length = 0;
 
     // Emit fresh usage and title updates from `sessions.info` if supported.
     await this.emitPostTurnMetadata();
@@ -957,6 +1226,58 @@ export class KomaSessionBridge {
         sessionId: this.sessionId,
         error: err instanceof Error ? err.message : String(err),
       });
+    }
+  }
+
+  /**
+   * Replays authoritative state messages (the transcript archive predates tool
+   * metadata). Assistant tool calls are paired with their `tool` result by id so
+   * a resumed session still shows the real calls, not only their text.
+   */
+  private replayStateMessages(messages: KomaState["messages"]): void {
+    const results = new Map<string, string>();
+    for (const msg of messages) {
+      if (msg.role === "tool" && msg.tool_call_id) {
+        results.set(msg.tool_call_id, msg.content);
+      }
+    }
+
+    for (const msg of messages) {
+      if (msg.role === "assistant") {
+        for (const call of msg.tool_calls ?? []) {
+          this.toolCounter += 1;
+          const descriptor = describeToolCall(call.name, call.arguments, this.toolCounter);
+          const result = results.get(call.id);
+          this.enqueueUpdate({
+            sessionUpdate: "tool_call",
+            toolCallId: call.id,
+            title: descriptor.title,
+            name: descriptor.name,
+            kind: descriptor.kind,
+            status: result !== undefined && toolResultFailed(result) ? "failed" : "completed",
+            rawInput: descriptor.rawInput,
+            ...(descriptor.locations.length > 0 ? { locations: descriptor.locations } : {}),
+            ...(result !== undefined
+              ? {
+                  content: [
+                    {
+                      type: "content",
+                      content: { type: "text", text: result },
+                    },
+                  ],
+                  rawOutput: { output: result },
+                }
+              : {}),
+            _meta: this.toolCallMeta(call.id, descriptor.agentSpawn),
+          });
+        }
+        this.emitHistoricalMessage("assistant", msg.content);
+      } else if (msg.role === "tool" && msg.tool_call_id && results.has(msg.tool_call_id)) {
+        // Already attached to its assistant call.
+        continue;
+      } else {
+        this.emitHistoricalMessage(msg.role, msg.content);
+      }
     }
   }
 

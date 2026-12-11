@@ -123,7 +123,7 @@ test("ACP initialize, session/new, streaming prompt, skills, usage, and session_
       assert.ok(commandsUpdate, "expected available_commands_update from Koma skills");
       assert.deepEqual(
         commandsUpdate.update.availableCommands.map((c) => c.name),
-        ["review-diff"],
+        ["internet", "review-diff"],
       );
     });
   } finally {
@@ -602,6 +602,163 @@ test("ACP startup roleModels applies overrides on session/new and rejects invali
     });
   } finally {
     await invalidHarness.cleanup();
+  }
+});
+
+test("ACP answers /internet locally instead of forwarding it to Koma", async () => {
+  const { handle, workspaceDir, cleanup } = makeHarness();
+  const updates = [];
+  const clientApp = acp
+    .client({ name: "slash-client" })
+    .onNotification(acp.methods.client.session.update, ({ params }) => {
+      updates.push(params.update);
+    });
+
+  try {
+    await clientApp.connectWith(handle.app, async (agent) => {
+      await agent.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+      const { sessionId } = await agent.request(acp.methods.agent.session.new, {
+        cwd: workspaceDir,
+        mcpServers: [],
+      });
+
+      const res = await agent.request(acp.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text: "/internet full" }],
+      });
+      assert.equal(res.stopReason, "end_turn");
+
+      const text = updates
+        .filter((u) => u.sessionUpdate === "agent_message_chunk")
+        .map((u) => (u.content.type === "text" ? u.content.text : ""))
+        .join("");
+      assert.match(text, /full internet tier/i);
+      assert.doesNotMatch(text, /Hello from Koma/);
+    });
+  } finally {
+    await cleanup();
+  }
+});
+
+test("ACP renders structured tool calls and tells internal minions from external agent spawns", async () => {
+  const { handle, workspaceDir, cleanup } = makeHarness();
+  const updates = [];
+  const clientApp = acp
+    .client({ name: "tool-call-client" })
+    .onNotification(acp.methods.client.session.update, ({ params }) => {
+      updates.push(params.update);
+    });
+
+  try {
+    await clientApp.connectWith(handle.app, async (agent) => {
+      await agent.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: { subagents: {} },
+      });
+      const { sessionId } = await agent.request(acp.methods.agent.session.new, {
+        cwd: workspaceDir,
+        mcpServers: [],
+      });
+
+      // 1. A plain tool call: full call metadata, then its result update.
+      await agent.request(acp.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text: "TOOL_CALLS" }],
+      });
+
+      const readCall = updates.find(
+        (u) => u.sessionUpdate === "tool_call" && u.toolCallId === "call-read-1",
+      );
+      assert.ok(readCall, "expected a tool_call for call-read-1");
+      assert.equal(readCall.name, "read");
+      assert.equal(readCall.title, "read(/tmp/demo.txt)");
+      assert.equal(readCall.kind, "read");
+      assert.deepEqual(readCall.rawInput, { path: "/tmp/demo.txt" });
+      assert.deepEqual(readCall.locations, [{ path: "/tmp/demo.txt" }]);
+      assert.equal(readCall.status, "in_progress");
+
+      const readDone = updates.find(
+        (u) =>
+          u.sessionUpdate === "tool_call_update" &&
+          u.toolCallId === "call-read-1" &&
+          u.status === "completed",
+      );
+      assert.ok(readDone, "expected call-read-1 to complete");
+      assert.equal(readDone.content[0].content.text, "demo file contents");
+
+      // 2. Internal minion spawn: `task` is annotated as an internal agent and
+      // the child session is announced/referenced.
+      await agent.request(acp.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text: "MINION_SPAWN" }],
+      });
+
+      const taskCall = updates.find(
+        (u) => u.sessionUpdate === "tool_call" && u.toolCallId === "call-task-1",
+      );
+      assert.ok(taskCall, "expected a tool_call for call-task-1");
+      assert.equal(taskCall._meta.koma.agentSpawn.origin, "internal");
+      assert.equal(taskCall._meta.koma.agentSpawn.kind, "minion");
+      assert.equal(taskCall._meta.koma.agentSpawn.agent, "researcher");
+      assert.equal(taskCall._meta.koma.agentSpawn.task, "find docs");
+
+      const childSessionId = `koma-subagent:${sessionId}:1`;
+      const announced = updates.find(
+        (u) => u.sessionUpdate === "subagent_update" && u.sessionId === childSessionId,
+      );
+      assert.ok(announced, "expected the minion to be announced as a child session");
+      assert.equal(announced.title, "researcher");
+      assert.equal(announced.description, "find docs");
+      assert.equal(announced.state.state, "running");
+
+      const linked = updates.find(
+        (u) =>
+          u.sessionUpdate === "tool_call_update" &&
+          u.toolCallId === "call-task-1" &&
+          u.content?.some((entry) => entry.type === "session"),
+      );
+      assert.equal(
+        linked?.content.find((entry) => entry.type === "session")?.sessionId,
+        childSessionId,
+      );
+
+      const done = updates.find(
+        (u) =>
+          u.sessionUpdate === "subagent_update" &&
+          u.sessionId === childSessionId &&
+          u.state.state === "idle",
+      );
+      assert.ok(done, "expected the minion's terminal state to be announced");
+
+      // 3. External agent spawn (T3 over MCP) is marked as external, with no
+      // child-session announcement of its own.
+      const beforeExternal = updates.length;
+      await agent.request(acp.methods.agent.session.prompt, {
+        sessionId,
+        prompt: [{ type: "text", text: "EXTERNAL_SPAWN" }],
+      });
+
+      const externalCall = updates.find(
+        (u) => u.sessionUpdate === "tool_call" && u.toolCallId === "call-external-1",
+      );
+      assert.ok(externalCall, "expected a tool_call for call-external-1");
+      assert.equal(externalCall._meta.koma.agentSpawn.origin, "external");
+      assert.equal(externalCall._meta.koma.agentSpawn.kind, "agent");
+      assert.equal(externalCall._meta.koma.agentSpawn.server, "t3-code");
+      assert.equal(externalCall._meta.koma.agentSpawn.tool, "delegate_task");
+      assert.equal(
+        updates
+          .slice(beforeExternal)
+          .filter((u) => u.sessionUpdate === "subagent_update").length,
+        0,
+        "an external agent must not be announced as an internal child",
+      );
+    });
+  } finally {
+    await cleanup();
   }
 });
 

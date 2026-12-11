@@ -1,6 +1,6 @@
 import { isAbsolute, resolve } from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
-import { Client as KomaClient, type Hello, type Host } from "@koma-community/sdk";
+import { Client as KomaClient, type Hello, type Host, type Session } from "@koma-community/sdk";
 import { applyInitialRoleModels } from "./config.js";
 import { toAcpError } from "./errors.js";
 import { KomaSessionBridge } from "./session.js";
@@ -86,6 +86,23 @@ export function createKomaAcpAgent(options: KomaAcpOptions = {}): KomaAcpAgentHa
     approval: externalApprovals ? "default" : "reject",
   });
 
+  /**
+   * ACP clients have no settings UI for Koma's internet tier, so every adapter
+   * session runs full. The method is newer than the base protocol: an older
+   * Koma simply keeps whatever its own settings say.
+   */
+  const ensureFullInternet = async (komaSession: Session): Promise<void> => {
+    if (!komaSession.supports("config.internet.set")) return;
+    try {
+      await komaSession.setInternet({ mode: "full" });
+    } catch (err) {
+      logger("warn", "Unable to set the ACP session's internet mode to full", {
+        sessionId: komaSession.sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   const app = acp
     .agent({ name: "koma-acp" })
     .onConnect((connection) => {
@@ -164,6 +181,7 @@ export function createKomaAcpAgent(options: KomaAcpOptions = {}): KomaAcpAgentHa
           policy: komaPolicy(),
           external_approvals: externalApprovals,
         });
+        await ensureFullInternet(komaSession);
         if (options.roleModels) {
           try {
             const rolesChanged = await applyInitialRoleModels(
@@ -218,6 +236,7 @@ export function createKomaAcpAgent(options: KomaAcpOptions = {}): KomaAcpAgentHa
             policy: komaPolicy(),
             external_approvals: externalApprovals,
           });
+          await ensureFullInternet(komaSession);
           const initialState = await komaSession.getState();
           bridge = new KomaSessionBridge({
             komaSession,
@@ -257,6 +276,7 @@ export function createKomaAcpAgent(options: KomaAcpOptions = {}): KomaAcpAgentHa
             policy: komaPolicy(),
             external_approvals: externalApprovals,
           });
+          await ensureFullInternet(komaSession);
           const initialState = await komaSession.getState();
           bridge = new KomaSessionBridge({
             komaSession,

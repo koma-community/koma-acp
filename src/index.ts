@@ -26,7 +26,25 @@ export {
   type SessionConfigSnapshot,
 } from "./config.js";
 export { convertPromptToKomaInput, type ConvertedPrompt } from "./prompt.js";
-export { describeApprovalGate, describeToolMessage, inferToolKind, type ToolDescriptor } from "./tools.js";
+export {
+  BUILTIN_COMMANDS,
+  mergeAvailableCommands,
+  parseLocalCommand,
+  runLocalCommand,
+  type LocalCommand,
+} from "./commands.js";
+export {
+  classifyAgentSpawn,
+  describeApprovalGate,
+  describeToolCall,
+  describeToolMessage,
+  inferToolKind,
+  splitMcpToolName,
+  toolResultFailed,
+  type AgentSpawnInfo,
+  type ToolCallDescriptor,
+  type ToolDescriptor,
+} from "./tools.js";
 export { toAcpError } from "./errors.js";
 export {
   createStderrLogger,
